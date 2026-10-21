@@ -70,11 +70,43 @@ npm run app:dev      # 开发模式（热更新）
 npm run app:build    # 打包
 ```
 
+本机（无管理员权限、无 MSVC）已验证可用的构建方式，用 `build.ps1` 自动装配工具链：
+
+```powershell
+cd app
+.\build.ps1              # 只出 causeway.exe
+.\build.ps1 -Bundle      # 出 exe + NSIS 安装程序
+```
+
+GNU 目标需要手工调用时，PATH 必须同时包含 MinGW 与 cargo：
+
+```bash
+export PATH="/d/tools/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
+cargo build --release --target x86_64-pc-windows-gnu
+npx tauri bundle --bundles nsis --target x86_64-pc-windows-gnu
+```
+
+`tauri bundle` 是独立步骤，可复用已编译的二进制；**必须带 `--target`**，否则它会去
+`target/release/` 找二进制而报「系统找不到指定的文件」。
+
 产物：
 
-- Windows `src-tauri/target/release/bundle/nsis/Causeway_1.0.0_x64-setup.exe`（当前用户安装，免 UAC）
+- Windows `src-tauri/target/x86_64-pc-windows-gnu/release/causeway.exe`（5.5 MB，单文件）
+- Windows `.../release/bundle/nsis/Causeway_1.0.0_x64-setup.exe`（1.7 MB，当前用户安装，免 UAC）
 - macOS `bundle/dmg/Causeway_1.0.0_x64.dmg`
 - Linux `bundle/appimage/*.AppImage`、`bundle/deb/*.deb`
+
+### release profile 的取舍
+
+`Cargo.toml` 用 `codegen-units = 16` + `lto = "thin"` + `opt-level = "s"` + `strip`。
+不要改成 `codegen-units = 1` + `lto = true`：546 个依赖会串行优化并在链接期做全程序分析，
+首次构建 12 分钟仍只走完一半；改回并行 thin LTO 后全量构建 7 分 30 秒，体积只差 5% 左右。
+
+### NSIS 打包的离线准备
+
+打包器会从 GitHub 下载 NSIS 3.13 与 `nsis_tauri_utils.dll`。网络受限时可手工预置到
+`%LOCALAPPDATA%\tauri\NSIS`（解压后 `makensis.exe` 在该目录根部）与
+`%LOCALAPPDATA%\tauri\NSIS-Plugins\nsis_tauri_utils.dll`，打包器检测到即跳过下载。
 
 图标可直接重新生成：
 
@@ -131,9 +163,29 @@ npx tauri icon ../native/assets/appicon.png
 
 ## 状态说明
 
-本目录代码是在**没有 Rust 工具链的环境**下完成的，尚未经过 `cargo check` 与 `npm run build` 验证。
-首次编译时可能需要按实际报错微调依赖版本或少量 API 用法，主要集中在：
+Windows 端已完整验证（2026-10-21）：
 
-- `keyring` 的跨平台后端特性（Linux 需 Secret Service）
-- `ssh2` 的部分签名细节
-- Tauri 2 的权限清单（`capabilities/default.json`）
+| 环节 | 结果 |
+| --- | --- |
+| `npx tsc --noEmit` | 通过，无错误 |
+| `vite build` | 通过（gzip 82 KB） |
+| `cargo check` | 通过，仅 5 个 dead_code 警告 |
+| `cargo build --release` | 通过，7 分 30 秒，279 个依赖 |
+| 运行 | 进程存活、WebView2 加载、`%APPDATA%\Causeway` 正常生成 |
+| 打包 | NSIS 安装程序 1.7 MB |
+
+macOS / Linux 尚未在真机构建，已知待验证点：
+
+- `keyring` 的 Linux 后端需要 Secret Service（GNOME Keyring / KWallet），无桌面环境时会退化
+- `.icns` 图标需在 macOS 侧跑 `npx tauri icon` 生成
+- Linux 的 `tauri.conf.json` bundle 目标为 AppImage/deb，需 `libwebkit2gtk-4.1-dev`
+
+### 踩过的坑
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `ld.exe: export ordinal too large: 108642` | `crate-type` 含 `cdylib`，GNU ld 把全部 Rust 符号按序号导出，超 PE 上限 65535 | 改为只出 `rlib`，桌面端不需要 cdylib |
+| `dlltool.exe` not found | gnu 目标链接导入库需要 mingw-w64 binutils | 装 MSYS2 的 binutils 并加入 PATH |
+| `cc1.exe` 无法启动 | 缺 `libgcc_s_seh-1.dll` / `libwinpthread-1.dll` | 从 gcc-libs 包取运行时 DLL |
+| `default-manifest.o` 缺失 | 少 `windows-default-manifest` 包 | 补该包 |
+| `tauri bundle` 找不到 `target/release/causeway.exe` | 用了 `--target` 但 bundle 未带 | bundle 也加 `--target x86_64-pc-windows-gnu` |

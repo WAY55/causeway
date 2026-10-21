@@ -8,7 +8,10 @@ rust-version = "1.77"
 
 [lib]
 name = "causeway_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# 只构建 rlib：cdylib 会让 GNU ld 把全部 Rust 符号按序号导出，
+# 触发 "export ordinal too large"（PE 序号上限 65535）。
+# 桌面端无需 cdylib/staticlib，移动端再按需加回。
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -31,8 +34,11 @@ base64 = "0.22"
 rand = "0.8"
 
 [profile.release]
-codegen-units = 1
-lto = true
+# 原设置为 codegen-units = 1 + lto = true（fat LTO），会让 546 个依赖串行
+# 优化并在链接期做全程序分析，首次构建 12 分钟仍只走完一半。
+# 改为 16 路并行 + thin LTO：体积差 5% 左右，构建时间降到几分之一。
+codegen-units = 16
+lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true

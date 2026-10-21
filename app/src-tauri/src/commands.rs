@@ -208,7 +208,7 @@ async fn ensure_sftp(state: &Arc<AppState>, host_id: &str) -> Result<svc::SftpHa
         return Ok(h);
     }
     let target = target_for(state, host_id)?;
-    let created = blocking(move || svc::start_sftp(&target).map_err(|e| e.to_string())).await?;
+    let created = blocking(move || svc::start_sftp(target).map_err(|e| e.to_string())).await?;
     state
         .sftps
         .lock()

@@ -248,8 +248,9 @@ pub fn start_sftp(target: Target) -> AppResult<SftpHandle> {
         let sftp = match session.sftp() {
             Ok(s) => s,
             Err(e) => {
+                let msg = format!("{e}");
                 while let Ok((_, reply)) = rx.recv() {
-                    let _ = reply.send(Err(AppError::from(e)));
+                    let _ = reply.send(Err(AppError::new(msg.clone())));
                 }
                 return;
             }
@@ -279,16 +280,13 @@ fn to_entry(path: &Path, stat: &ssh2::FileStat) -> SftpEntry {
 
 fn list_dir(sftp: &ssh2::Sftp, dir: &str) -> AppResult<Value> {
     let path = Path::new(dir);
-    let mut file = sftp
-        .opendir(path)
+    let listing = sftp
+        .readdir(path)
         .map_err(|e| AppError::new(format!("打开目录 {dir} 失败: {e}")))?;
-    let mut entries = Vec::new();
-    while let Some((p, stat)) = file.readdir() {
-        if p.file_name().map(|n| n == "." || n == "..").unwrap_or(false) {
-            continue;
-        }
-        entries.push(to_entry(&p, &stat));
-    }
+    let mut entries: Vec<SftpEntry> = listing
+        .iter()
+        .map(|(p, stat)| to_entry(p, stat))
+        .collect();
     entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
@@ -324,17 +322,11 @@ fn remove_recursive(sftp: &ssh2::Sftp, path: &str) -> AppResult<()> {
         .lstat(Path::new(path))
         .map_err(|e| AppError::new(format!("stat {path} 失败: {e}")))?;
     if stat.is_dir() {
-        let mut file = sftp.opendir(Path::new(path))?;
-        let mut children = Vec::new();
-        while let Some((p, _)) = file.readdir() {
-            if p.file_name().map(|n| n == "." || n == "..").unwrap_or(false) {
-                continue;
-            }
-            children.push(p.to_string_lossy().to_string());
-        }
-        drop(file);
-        for child in children {
-            remove_recursive(sftp, &child)?;
+        let listing = sftp
+            .readdir(Path::new(path))
+            .map_err(|e| AppError::new(format!("读取目录 {path} 失败: {e}")))?;
+        for (child, _) in listing {
+            remove_recursive(sftp, &child.to_string_lossy())?;
         }
         sftp.rmdir(Path::new(path))
             .map_err(|e| AppError::new(format!("删除目录 {path} 失败: {e}")))?;
@@ -421,6 +413,7 @@ pub fn start_tunnel(
 
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
+    let remote_log = remote_host.clone();
     thread::spawn(move || {
         loop {
             if flag.load(Ordering::SeqCst) {
@@ -447,7 +440,7 @@ pub fn start_tunnel(
         }
     });
 
-    log_info!("隧道已启动 127.0.0.1:{actual_port} -> {remote_host}:{remote_port}");
+    log_info!("隧道已启动 127.0.0.1:{actual_port} -> {remote_log}:{remote_port}");
     Ok((TunnelHandle { stop }, actual_port))
 }
 

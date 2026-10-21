@@ -13,6 +13,10 @@
 #   .\build.ps1               # 构建 release 可执行文件
 #   .\build.ps1 -Bundle       # 构建并打包安装程序（NSIS）
 #   .\build.ps1 -Dev          # 开发模式启动（vite dev server + tauri）
+#
+# 注意：必须经由 `tauri build` 构建。直接 `cargo build --release` 会缺少
+# `tauri/custom-protocol` 特性，产物把 devUrl（http://localhost:1420）当页面地址，
+# 安装后 WebView 报「拒绝连接」。若确需手工 cargo 构建，要加 --features custom-protocol。
 
 param(
     [switch]$Bundle,

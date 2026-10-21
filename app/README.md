@@ -82,7 +82,16 @@ GNU 目标需要手工调用时，PATH 必须同时包含 MinGW 与 cargo：
 
 ```bash
 export PATH="/d/tools/msys64/mingw64/bin:$HOME/.cargo/bin:$PATH"
-cargo build --release --target x86_64-pc-windows-gnu
+npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
+```
+
+**不要用裸 `cargo build --release` 出发布产物。** `tauri build` 会额外传
+`tauri/custom-protocol` 特性，它决定前端资源是编译期内嵌还是运行时连 `devUrl`；
+漏掉这个特性编出来的程序安装后只会显示「localhost 拒绝连接」。若确实要手工 cargo 构建，
+必须带上该特性，否则产物不可分发：
+
+```bash
+cargo build --release --target x86_64-pc-windows-gnu --features custom-protocol
 npx tauri bundle --bundles nsis --target x86_64-pc-windows-gnu
 ```
 
@@ -91,10 +100,13 @@ npx tauri bundle --bundles nsis --target x86_64-pc-windows-gnu
 
 产物：
 
-- Windows `src-tauri/target/x86_64-pc-windows-gnu/release/causeway.exe`（5.5 MB，单文件）
-- Windows `.../release/bundle/nsis/Causeway_1.0.0_x64-setup.exe`（1.7 MB，当前用户安装，免 UAC）
-- macOS `bundle/dmg/Causeway_1.0.0_x64.dmg`
+- Windows `src-tauri/target/x86_64-pc-windows-gnu/release/causeway.exe`（5.6 MB，单文件）
+- Windows `.../release/bundle/nsis/Causeway_1.0.1_x64-setup.exe`（1.7 MB，当前用户安装，免 UAC）
+- macOS `bundle/dmg/Causeway_1.0.1_x64.dmg`
 - Linux `bundle/appimage/*.AppImage`、`bundle/deb/*.deb`
+
+判断一个 exe 是否可分发：内嵌资源后体积比 dev 构建大约 70 KB；启动后不应出现任何到
+`localhost:1420` 的连接。
 
 ### release profile 的取舍
 
@@ -170,9 +182,9 @@ Windows 端已完整验证（2026-10-21）：
 | `npx tsc --noEmit` | 通过，无错误 |
 | `vite build` | 通过（gzip 82 KB） |
 | `cargo check` | 通过，仅 5 个 dead_code 警告 |
-| `cargo build --release` | 通过，7 分 30 秒，279 个依赖 |
-| 运行 | 进程存活、WebView2 加载、`%APPDATA%\Causeway` 正常生成 |
-| 打包 | NSIS 安装程序 1.7 MB |
+| `npx tauri build --target x86_64-pc-windows-gnu` | 通过，全量 7 分 30 秒 / 改特性后增量 1 分 15 秒 |
+| 运行 | 进程存活、WebView2 加载、无 `localhost:1420` 连接、`%APPDATA%\Causeway` 正常生成 |
+| 打包 | NSIS 安装程序 1.7 MB（1.0.1） |
 
 macOS / Linux 尚未在真机构建，已知待验证点：
 
@@ -184,6 +196,7 @@ macOS / Linux 尚未在真机构建，已知待验证点：
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
+| 安装后窗口显示 `localhost 拒绝连接`（`ERR_CONNECTION_REFUSED`） | 手工 `cargo build --release` 没有 `tauri/custom-protocol` 特性，`tauri` 的 build script 判定为 dev（`cargo:dev=true`），运行时去连 `devUrl` 而非内嵌资源 | 必须用 `tauri build` 构建；手工 cargo 构建要加 `--features custom-protocol` |
 | `ld.exe: export ordinal too large: 108642` | `crate-type` 含 `cdylib`，GNU ld 把全部 Rust 符号按序号导出，超 PE 上限 65535 | 改为只出 `rlib`，桌面端不需要 cdylib |
 | `dlltool.exe` not found | gnu 目标链接导入库需要 mingw-w64 binutils | 装 MSYS2 的 binutils 并加入 PATH |
 | `cc1.exe` 无法启动 | 缺 `libgcc_s_seh-1.dll` / `libwinpthread-1.dll` | 从 gcc-libs 包取运行时 DLL |

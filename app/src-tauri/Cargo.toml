@@ -1,6 +1,6 @@
 [package]
 name = "causeway"
-version = "1.0.0"
+version = "1.0.1"
 description = "Causeway — SSH 工作台"
 authors = ["Causeway"]
 edition = "2021"
@@ -12,6 +12,12 @@ name = "causeway_lib"
 # 触发 "export ordinal too large"（PE 序号上限 65535）。
 # 桌面端无需 cdylib/staticlib，移动端再按需加回。
 crate-type = ["rlib"]
+
+# custom-protocol 决定编译期嵌入前端资源还是连 devUrl：
+# 不走 tauri build（即手工 cargo build）时，必须显式打开，否则产物会去连
+# http://localhost:1420，安装后表现为 WebView 显示「拒绝连接」。
+[features]
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

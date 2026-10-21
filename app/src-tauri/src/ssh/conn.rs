@@ -1,0 +1,151 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use ssh2::Session;
+
+use crate::error::{AppError, AppResult};
+use crate::paths;
+use crate::{log_info, log_warn};
+
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: Option<String>,
+    pub private_key_path: Option<String>,
+    pub timeout_ms: u64,
+}
+
+fn resolve(host: &str, port: u16, timeout_ms: u64) -> AppResult<std::net::SocketAddr> {
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|e| AppError::new(format!("无法解析 {host}:{port} — {e}")))?
+        .next()
+        .ok_or_else(|| AppError::new(format!("{host}:{port} 无可用地址")))
+        .map(|addr| {
+            let _ = timeout_ms;
+            addr
+        })
+}
+
+fn fingerprint(key: &[u8]) -> String {
+    let digest = Sha256::digest(key);
+    hex::encode(digest)
+}
+
+/// known_hosts 采用极简格式：`host:port sha256:<hex>`，逐行比对。
+/// 未知主机首次连接即写入（TOFU）；不一致立即拒绝（fail-closed）。
+fn verify_host_key(session: &Session, host: &str, port: u16) -> AppResult<()> {
+    let (key, _kind) = session
+        .host_key()
+        .ok_or_else(|| AppError::new("服务器未提供主机密钥"))?;
+    let actual = fingerprint(key);
+    let id = format!("{host}:{port}");
+    let path = paths::known_hosts_path();
+
+    let mut lines: Vec<String> = Vec::new();
+    if path.exists() {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| AppError::new(format!("known_hosts 无法读取（拒绝连接）: {e}")))?;
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let (Some(h), Some(fp)) = (parts.next(), parts.next()) else {
+                // 无法解析的行一律拒绝连接，避免静默降级
+                return Err(AppError::new("known_hosts 内容无法解析，已拒绝连接"));
+            };
+            if h == id {
+                if fp == format!("sha256:{actual}") {
+                    return Ok(());
+                }
+                log_warn!("主机密钥不匹配: {id}");
+                return Err(AppError::new(format!(
+                    "主机密钥与记录不一致，可能遭受中间人攻击（{id}）。\
+                     确认无误后请删除 {} 中对应行再重试。",
+                    path.display()
+                )));
+            }
+            lines.push(line.to_string());
+        }
+    }
+
+    lines.push(format!("{id} sha256:{actual}"));
+    let _ = fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)?;
+    file.write_all(lines.join("\n").as_bytes())?;
+    file.write_all(b"\n")?;
+    log_info!("已记录新主机密钥: {id}");
+    Ok(())
+}
+
+fn authenticate(session: &mut Session, target: &Target) -> AppResult<()> {
+    let key = target.private_key_path.clone().unwrap_or_default();
+    if !key.trim().is_empty() {
+        let key_path = PathBuf::from(&key);
+        if !key_path.exists() {
+            return Err(AppError::new(format!("私钥不存在: {}", key_path.display())));
+        }
+        session
+            .userauth_pubkey_file(&target.username, None, &key_path, None)
+            .map_err(|e| AppError::new(format!("私钥认证失败: {e}")))?;
+    } else {
+        let password = target
+            .password
+            .clone()
+            .ok_or_else(|| AppError::new("缺少登录口令"))?;
+        session
+            .userauth_password(&target.username, &password)
+            .map_err(|e| AppError::new(format!("口令认证失败: {e}")))?;
+    }
+    if !session.authenticated() {
+        return Err(AppError::new("认证未通过"));
+    }
+    Ok(())
+}
+
+/// 建立一条已完成握手与认证的会话。每个能力（终端 / 命令 / SFTP / 隧道）
+/// 各持有一条独立会话，规避 libssh2 会话非线程安全的问题。
+pub fn open_session(target: &Target) -> AppResult<Session> {
+    let addr = resolve(&target.host, target.port, target.timeout_ms)?;
+    let timeout = Duration::from_millis(target.timeout_ms.max(1_000));
+    let tcp = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| AppError::new(format!("连接 {} 失败: {e}", target.host)))?;
+    tcp.set_nodelay(true).ok();
+
+    let mut session = Session::new()?;
+    session.set_tcp_stream(tcp);
+    session.set_timeout(target.timeout_ms.min(u32::MAX as u64) as u32);
+    session
+        .handshake()
+        .map_err(|e| AppError::new(format!("SSH 握手失败: {e}")))?;
+    verify_host_key(&session, &target.host, target.port)?;
+    authenticate(&mut session, target)?;
+    Ok(session)
+}
+
+/// 探测连通性：只建连 + 握手 + 认证，立即断开
+pub fn probe(target: &Target) -> AppResult<u64> {
+    let started = std::time::Instant::now();
+    let session = open_session(target)?;
+    session.disconnect(None, "", None).ok();
+    Ok(started.elapsed().as_millis() as u64)
+}
+
+pub fn drain(reader: &mut impl Read, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    let mut chunk = [0u8; 8192];
+    let n = reader.read(&mut chunk)?;
+    buf.extend_from_slice(&chunk[..n]);
+    Ok(n)
+}

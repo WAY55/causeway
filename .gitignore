@@ -10,6 +10,18 @@ dist/
 *.obj
 *.user
 *.VC.db
+
+# 旧 Qt 实现（保留作参照，构建产物不入库）
 native/build/
+
+# Tauri / 前端
+app/node_modules/
+app/dist/
+app/src-tauri/target/
+app/src-tauri/gen/
+
 # 含本机 MCP 令牌，勿提交
 opencode.json
+
+# 工具链临时日志
+aqtinstall.log

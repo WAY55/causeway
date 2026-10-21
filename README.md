@@ -1,7 +1,10 @@
 # Causeway
 
+> **改造中**：项目正在从 C++/Qt 迁移到 **Tauri**（Rust + TypeScript），实现位于 [`app/`](app/README.md)。
+> 迁移完成后 `native/` 将被移除。下文描述的是旧实现的构建方式，仅作参照保留。
+
 Causeway 是一个 Windows 桌面 SSH 工作台：主机管理、终端、批量命令、SFTP 与端口转发集中在一处，并内置本地 MCP（Model Context Protocol）服务，供 opencode 等 AI 客户端调用。
-本项目为原生 C++17 + Qt Widgets 实现，编译产物为单个可执行文件目录（onedir），运行时不依赖 Python。
+旧实现为原生 C++17 + Qt Widgets，编译产物为单个可执行文件目录（onedir），运行时不依赖 Python。
 
 ## 功能
 

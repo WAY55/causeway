@@ -1,0 +1,502 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
+
+use crate::error::{AppError, AppResult};
+use crate::model::{ExecResult, SftpEntry};
+use crate::ssh::conn::{open_session, Target};
+use crate::{log_error, log_info};
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+// ---------------------------------------------------------------- 一次性命令
+
+pub fn exec(
+    target: &Target,
+    command: &str,
+    timeout_ms: u64,
+    max_bytes: usize,
+) -> AppResult<ExecResult> {
+    let started = Instant::now();
+    let session = open_session(target)?;
+    let mut channel = session.channel_session()?;
+    channel.exec(command)?;
+    session.set_blocking(false);
+    let mut stderr_channel = channel.stderr();
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 8192];
+    let mut timed_out = false;
+    let mut truncated = false;
+
+    loop {
+        if started.elapsed().as_millis() as u64 >= timeout_ms {
+            timed_out = true;
+            break;
+        }
+        let mut activity = false;
+
+        match channel.read(&mut out_buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                activity = true;
+                if stdout.len() + n <= max_bytes {
+                    stdout.extend_from_slice(&out_buf[..n]);
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+
+        match stderr_channel.read(&mut err_buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                activity = true;
+                if stderr.len() + n <= max_bytes {
+                    stderr.extend_from_slice(&err_buf[..n]);
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => {}
+        }
+
+        if channel.eof() && !activity {
+            break;
+        }
+        if !activity {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    let exit_code = if timed_out {
+        -1
+    } else {
+        channel.exit_status().unwrap_or(-1)
+    };
+    channel.send_eof().ok();
+    channel.wait_close().ok();
+    session.disconnect(None, "", None).ok();
+
+    Ok(ExecResult {
+        stdout: String::from_utf8_lossy(&stdout).to_string(),
+        stderr: String::from_utf8_lossy(&stderr).to_string(),
+        exit_code,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        timed_out,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------- 交互式终端
+
+pub enum ShellCmd {
+    Input(Vec<u8>),
+    Resize(u32, u32),
+    Close,
+}
+
+pub struct ShellHandle {
+    pub tx: mpsc::Sender<ShellCmd>,
+}
+
+pub fn start_shell(
+    app: AppHandle,
+    session_id: String,
+    target: Target,
+    cols: u32,
+    rows: u32,
+) -> ShellHandle {
+    let (tx, rx) = mpsc::channel::<ShellCmd>();
+    let id = session_id.clone();
+    thread::spawn(move || {
+        if let Err(e) = run_shell(&app, &session_id, &target, cols, rows, rx) {
+            log_error!("终端 {session_id} 结束: {e}");
+            let _ = app.emit(
+                "ssh:closed",
+                json!({ "sessionId": session_id, "reason": e.to_string() }),
+            );
+            return;
+        }
+        let _ = app.emit(
+            "ssh:closed",
+            json!({ "sessionId": session_id, "reason": "" }),
+        );
+    });
+    log_info!("终端已启动: {id}");
+    ShellHandle { tx }
+}
+
+fn run_shell(
+    app: &AppHandle,
+    session_id: &str,
+    target: &Target,
+    cols: u32,
+    rows: u32,
+    rx: mpsc::Receiver<ShellCmd>,
+) -> AppResult<()> {
+    let session = open_session(target)?;
+    let mut channel = session.channel_session()?;
+    channel.request_pty("xterm-256color", None, Some((cols, rows, 0, 0)))?;
+    channel.shell()?;
+    session.set_blocking(false);
+
+    let mut buf = [0u8; 8192];
+    loop {
+        let mut idle = true;
+
+        loop {
+            match channel.read(&mut buf) {
+                Ok(0) => {
+                    // 对端关闭
+                    channel.send_eof().ok();
+                    channel.wait_close().ok();
+                    session.disconnect(None, "", None).ok();
+                    return Ok(());
+                }
+                Ok(n) => {
+                    idle = false;
+                    let _ = app.emit(
+                        "ssh:data",
+                        json!({ "sessionId": session_id, "data": b64(&buf[..n]) }),
+                    );
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    channel.send_eof().ok();
+                    session.disconnect(None, "", None).ok();
+                    return Ok(());
+                }
+            }
+        }
+
+        while let Ok(cmd) = rx.try_recv() {
+            idle = false;
+            match cmd {
+                ShellCmd::Input(data) => {
+                    channel.write_all(&data).ok();
+                    channel.flush().ok();
+                }
+                ShellCmd::Resize(c, r) => {
+                    channel.request_pty_size(c, r, None, None).ok();
+                }
+                ShellCmd::Close => {
+                    channel.send_eof().ok();
+                    channel.wait_close().ok();
+                    session.disconnect(None, "", None).ok();
+                    return Ok(());
+                }
+            }
+        }
+
+        if idle {
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
+
+// ---------------------------------------------------------------- SFTP
+
+pub enum SftpOp {
+    List(String),
+    Read(String),
+    Write(String, Vec<u8>),
+    Upload(String, String),
+    Download(String, String),
+    Mkdir(String),
+    Remove(String, bool),
+    Rename(String, String),
+}
+
+#[derive(Clone)]
+pub struct SftpHandle {
+    pub tx: mpsc::Sender<(SftpOp, mpsc::Sender<AppResult<Value>>)>,
+}
+
+pub fn start_sftp(target: Target) -> AppResult<SftpHandle> {
+    let (tx, rx) = mpsc::channel::<(SftpOp, mpsc::Sender<AppResult<Value>>)>();
+    // 先用一条探测会话确认可用，避免异步失败难以反馈
+    drop(open_session(&target)?);
+
+    let worker = target.clone();
+    thread::spawn(move || {
+        let session = match open_session(&worker) {
+            Ok(s) => s,
+            Err(e) => {
+                while let Ok((_, reply)) = rx.recv() {
+                    let _ = reply.send(Err(AppError::new(e.to_string())));
+                }
+                return;
+            }
+        };
+        let sftp = match session.sftp() {
+            Ok(s) => s,
+            Err(e) => {
+                while let Ok((_, reply)) = rx.recv() {
+                    let _ = reply.send(Err(AppError::from(e)));
+                }
+                return;
+            }
+        };
+        while let Ok((op, reply)) = rx.recv() {
+            let _ = reply.send(handle_sftp(&sftp, op));
+        }
+        session.disconnect(None, "", None).ok();
+    });
+    Ok(SftpHandle { tx })
+}
+
+fn to_entry(path: &Path, stat: &ssh2::FileStat) -> SftpEntry {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string_lossy().to_string());
+    SftpEntry {
+        name,
+        path: path.to_string_lossy().to_string(),
+        is_dir: stat.is_dir(),
+        size: stat.size.unwrap_or(0),
+        modified: stat.mtime.unwrap_or(0) as u32,
+        permissions: stat.perm.unwrap_or(0),
+    }
+}
+
+fn list_dir(sftp: &ssh2::Sftp, dir: &str) -> AppResult<Value> {
+    let path = Path::new(dir);
+    let mut file = sftp
+        .opendir(path)
+        .map_err(|e| AppError::new(format!("打开目录 {dir} 失败: {e}")))?;
+    let mut entries = Vec::new();
+    while let Some((p, stat)) = file.readdir() {
+        if p.file_name().map(|n| n == "." || n == "..").unwrap_or(false) {
+            continue;
+        }
+        entries.push(to_entry(&p, &stat));
+    }
+    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+    });
+    Ok(serde_json::to_value(entries)?)
+}
+
+fn read_remote(sftp: &ssh2::Sftp, path: &str, max: usize) -> AppResult<Vec<u8>> {
+    let mut file = sftp
+        .open(Path::new(path))
+        .map_err(|e| AppError::new(format!("打开 {path} 失败: {e}")))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16384];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > max {
+            return Err(AppError::new(format!("文件超过 {max} 字节上限")));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+fn remove_recursive(sftp: &ssh2::Sftp, path: &str) -> AppResult<()> {
+    if path.trim().is_empty() || path == "/" || path == "." || path == ".." {
+        return Err(AppError::new("拒绝删除根路径"));
+    }
+    let stat = sftp
+        .lstat(Path::new(path))
+        .map_err(|e| AppError::new(format!("stat {path} 失败: {e}")))?;
+    if stat.is_dir() {
+        let mut file = sftp.opendir(Path::new(path))?;
+        let mut children = Vec::new();
+        while let Some((p, _)) = file.readdir() {
+            if p.file_name().map(|n| n == "." || n == "..").unwrap_or(false) {
+                continue;
+            }
+            children.push(p.to_string_lossy().to_string());
+        }
+        drop(file);
+        for child in children {
+            remove_recursive(sftp, &child)?;
+        }
+        sftp.rmdir(Path::new(path))
+            .map_err(|e| AppError::new(format!("删除目录 {path} 失败: {e}")))?;
+    } else {
+        sftp.unlink(Path::new(path))
+            .map_err(|e| AppError::new(format!("删除文件 {path} 失败: {e}")))?;
+    }
+    Ok(())
+}
+
+fn handle_sftp(sftp: &ssh2::Sftp, op: SftpOp) -> AppResult<Value> {
+    match op {
+        SftpOp::List(dir) => list_dir(sftp, &dir),
+        SftpOp::Read(path) => {
+            let data = read_remote(sftp, &path, 4 * 1024 * 1024)?;
+            Ok(json!({ "path": path, "content": b64(&data), "size": data.len() }))
+        }
+        SftpOp::Write(path, data) => {
+            let mut file = sftp
+                .create(Path::new(&path))
+                .map_err(|e| AppError::new(format!("创建 {path} 失败: {e}")))?;
+            file.write_all(&data)?;
+            Ok(json!({ "path": path, "bytes": data.len() }))
+        }
+        SftpOp::Upload(local, remote) => {
+            let data = fs::read(&local)?;
+            let mut file = sftp
+                .create(Path::new(&remote))
+                .map_err(|e| AppError::new(format!("创建 {remote} 失败: {e}")))?;
+            file.write_all(&data)?;
+            Ok(json!({ "remote": remote, "bytes": data.len() }))
+        }
+        SftpOp::Download(remote, local) => {
+            let data = read_remote(sftp, &remote, 256 * 1024 * 1024)?;
+            fs::write(&local, &data)?;
+            Ok(json!({ "local": local, "bytes": data.len() }))
+        }
+        SftpOp::Mkdir(path) => {
+            sftp.mkdir(Path::new(&path), 0o755)
+                .map_err(|e| AppError::new(format!("创建目录 {path} 失败: {e}")))?;
+            Ok(json!({ "path": path }))
+        }
+        SftpOp::Remove(path, recursive) => {
+            if recursive {
+                remove_recursive(sftp, &path)?;
+            } else {
+                sftp.unlink(Path::new(&path))
+                    .map_err(|e| AppError::new(format!("删除 {path} 失败: {e}")))?;
+            }
+            Ok(json!({ "path": path }))
+        }
+        SftpOp::Rename(from, to) => {
+            sftp.rename(Path::new(&from), Path::new(&to), None)
+                .map_err(|e| AppError::new(format!("重命名失败: {e}")))?;
+            Ok(json!({ "from": from, "to": to }))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 本地端口转发
+
+pub struct TunnelHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl TunnelHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 每条转发连接使用独立 SSH 会话：libssh2 会话不可跨线程共享，
+/// 换取的是零锁竞争与连接间故障隔离。
+pub fn start_tunnel(
+    target: Target,
+    bind_port: u16,
+    remote_host: String,
+    remote_port: u16,
+) -> AppResult<(TunnelHandle, u16)> {
+    let listener = TcpListener::bind(("127.0.0.1", bind_port))
+        .map_err(|e| AppError::new(format!("绑定 127.0.0.1:{bind_port} 失败: {e}")))?;
+    let actual_port = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    thread::spawn(move || {
+        loop {
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let t = target.clone();
+                    let rh = remote_host.clone();
+                    thread::spawn(move || {
+                        if let Err(e) = forward(stream, &t, &rh, remote_port) {
+                            log_error!("转发连接异常: {e}");
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(e) => {
+                    log_error!("监听中断: {e}");
+                    break;
+                }
+            }
+        }
+    });
+
+    log_info!("隧道已启动 127.0.0.1:{actual_port} -> {remote_host}:{remote_port}");
+    Ok((TunnelHandle { stop }, actual_port))
+}
+
+fn forward(
+    mut stream: TcpStream,
+    target: &Target,
+    remote_host: &str,
+    remote_port: u16,
+) -> AppResult<()> {
+    let session = open_session(target)?;
+    let mut channel = session
+        .channel_direct_tcpip(remote_host, remote_port, None)
+        .map_err(|e| AppError::new(format!("打开转发通道失败: {e}")))?;
+    session.set_blocking(false);
+    stream.set_nonblocking(true)?;
+
+    let mut buf = [0u8; 16384];
+    loop {
+        let mut idle = true;
+
+        match channel.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                idle = false;
+                if stream.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                idle = false;
+                channel.write_all(&buf[..n]).ok();
+                channel.flush().ok();
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+
+        if idle {
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+    channel.send_eof().ok();
+    channel.wait_close().ok();
+    session.disconnect(None, "", None).ok();
+    Ok(())
+}

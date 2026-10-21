@@ -2,7 +2,7 @@
 
 用途：在没有外部 SSH 环境的机器上做端到端验证（密码 tester/secret）。
 依赖：paramiko（可用项目根目录的 .venv）。
-用法：python native/tools/run_fake_ssh.py [端口文件路径]
+用法：python app/tools/run_fake_ssh.py [端口文件路径]
 环境变量：FAKE_SSH_PORT 指定监听端口（默认随机），FAKE_SSH_DEBUG_LOG 记录客户端发送的原始字节
 """
 

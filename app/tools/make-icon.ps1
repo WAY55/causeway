@@ -1,7 +1,8 @@
-# 生成应用图标 native/assets/causeway.ico（深色圆角底 + 强调色 ">_" 字形）
-# 用法：powershell -ExecutionPolicy Bypass -File native\assets\make-icon.ps1
+# 生成应用图标 app/assets/causeway.ico（深色圆角底 + 强调色 ">_" 字形），
+# 同时导出 128px 的 appicon.png 供 make-icons.py 缩放成 Tauri 所需的多档 PNG。
+# 用法：powershell -ExecutionPolicy Bypass -File app\tools\make-icon.ps1 -Out app\assets\causeway.ico
 param(
-    [string]$Out = (Join-Path $PSScriptRoot "causeway.ico")
+    [string]$Out = (Join-Path (Split-Path -Parent $PSScriptRoot) "assets\causeway.ico")
 )
 
 $ErrorActionPreference = "Stop"
@@ -104,5 +105,5 @@ Write-Output ("icon written: {0} ({1:N1} KB, sizes {2})" -f $Out, ((Get-Item -Li
 if ($pngForQt) {
     $qtPng = Join-Path (Split-Path -Parent $Out) "appicon.png"
     [System.IO.File]::WriteAllBytes($qtPng, $pngForQt)
-    Write-Output ("qt icon written: {0}" -f $qtPng)
+    Write-Output ("appicon written: {0}" -f $qtPng)
 }

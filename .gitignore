@@ -11,9 +11,6 @@ dist/
 *.user
 *.VC.db
 
-# 旧 Qt 实现（保留作参照，构建产物不入库）
-native/build/
-
 # Tauri / 前端
 app/node_modules/
 app/dist/

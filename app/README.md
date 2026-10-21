@@ -5,7 +5,10 @@
 
 ## 与旧实现的对应关系
 
-| 旧实现（`native/`，C++/Qt） | 新实现 | 说明 |
+旧实现（C++17 + Qt Widgets）已从仓库移除，下表保留用于追溯设计取舍；需要查阅旧代码时
+可从 `main` 分支历史中恢复（移除提交的上一个版本）。
+
+| 旧实现（已移除） | 新实现 | 说明 |
 | --- | --- | --- |
 | `core/paths.cpp` | `src-tauri/src/paths.rs` | `%APPDATA%` → `dirs::data_dir()`，三端自动适配 |
 | `core/crypto.cpp`（DPAPI） | `src-tauri/src/secret.rs` | 系统密钥环：Credential Manager / Keychain / Secret Service |
@@ -38,7 +41,10 @@ app/
       mcp/{server,tools,protocol,confirm}.rs
     tauri.conf.json       窗口与打包配置
     icons/                多尺寸图标
-  tools/make-icons.py     零依赖图标生成脚本
+  assets/                 图标源文件（appicon.png、causeway.ico）
+  tools/make-icons.py     零依赖 PNG 缩放脚本
+  tools/make-icon.ps1     生成多尺寸 causeway.ico 与 appicon.png
+  tools/fake_ssh_server.py 测试用假 SSH 服务器（paramiko）
 ```
 
 ## 线程模型
@@ -123,9 +129,9 @@ npx tauri bundle --bundles nsis --target x86_64-pc-windows-gnu
 图标可直接重新生成：
 
 ```bash
-python tools/make-icons.py ../native/assets/appicon.png src-tauri/icons
+python tools/make-icons.py ../assets/appicon.png src-tauri/icons
 # 或使用官方生成器（含 .icns）
-npx tauri icon ../native/assets/appicon.png
+npx tauri icon ../assets/appicon.png
 ```
 
 ## 数据目录

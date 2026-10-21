@@ -1,0 +1,34 @@
+#pragma code_page(65001)
+
+#include <windows.h>
+
+IDI_APPICON ICON "@ICON_PATH@"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @VERSION_COMMA@
+ PRODUCTVERSION @VERSION_COMMA@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "Causeway"
+            VALUE "FileDescription", "Causeway"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "Causeway"
+            VALUE "LegalCopyright", "Copyright (C) 2026"
+            VALUE "OriginalFilename", "Causeway.exe"
+            VALUE "ProductName", "Causeway"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

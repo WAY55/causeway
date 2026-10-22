@@ -23,5 +23,6 @@ opencode.json
 # 工具链临时日志
 aqtinstall.log
 
-# 会话内截图核对产物（留档的图放 app/docs/screenshots/）
-.workbuddy/*.png
+# WorkBuddy 本地工作数据（记忆、会话截图核对产物）——只留本地，不入库
+# 需要留档的截图请放 app/docs/screenshots/
+.workbuddy/

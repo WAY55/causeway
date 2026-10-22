@@ -1,5 +1,5 @@
 /**
- * 应用外壳：顶栏 + 图标栏/窗格/舞台/状态栏。
+ * 应用外壳：顶栏（菜单栏）+ 窗格/舞台/状态栏。
  *
  * 职责边界：
  *   layout    —— 窗格怎么摆（停靠、尺寸、显隐）
@@ -12,9 +12,10 @@
 import { api, onMcpConfirm, type ConfirmRequest, type Host } from "./api";
 import { emitBus, onBus } from "./bus";
 import type { AppContext } from "./context";
+import { installDesktopBehaviors } from "./desktop";
 import { Layout } from "./layout";
 import { createHistoryPane } from "./panes/history-pane";
-import { createSessionsPane } from "./panes/sessions-pane";
+import { createHostsPane } from "./panes/hosts-pane";
 import { createSnippetsPane } from "./panes/snippets-pane";
 import {
   flushPrefs,
@@ -23,6 +24,10 @@ import {
   loadPrefs,
   matchedPreset,
   onPrefsChange,
+  setTermFontSize,
+  TERM_FONT_DEFAULT,
+  TERM_FONT_MAX,
+  TERM_FONT_MIN,
   toggleAllPanes,
   togglePane,
   updatePrefs,
@@ -32,11 +37,16 @@ import { Sessions } from "./sessions";
 import { loadHistory } from "./stores/history";
 import { loadSnippets } from "./stores/snippets";
 import { applyTheme, themeMeta, THEMES, watchSystemTheme, type ThemeChoice } from "./theme";
-import { closePopover, escapeHtml, errorText, icon, isPopoverOpen, popover, toast } from "./ui";
+import { closePopover, dialog, escapeHtml, errorText, icon, isPopoverOpen, popover, toast } from "./ui";
 import { openHostEditor } from "./views/host-editor";
+import { isPaletteOpen, openPalette } from "./views/palette";
 import { Workspace } from "./workspace";
 
 const app = document.getElementById("app")!;
+
+// 先关掉 WebView 的自动填充与默认右键菜单，再渲染任何界面
+installDesktopBehaviors();
+
 app.className = "app";
 app.innerHTML = `
   <header class="topbar">
@@ -45,9 +55,14 @@ app.innerHTML = `
       <span class="brand-name">Causeway</span>
       <span class="brand-sub">SSH 工作台</span>
     </div>
-    <button type="button" class="top-btn" id="btn-layout">${icon("layout", 14)}<span id="layout-label">经典三栏</span></button>
+    <nav class="menubar" id="menubar" role="menubar" aria-label="主菜单">
+      <button type="button" class="menu-trigger" data-menu="session" role="menuitem" aria-haspopup="menu">会话</button>
+      <button type="button" class="menu-trigger" data-menu="view" role="menuitem" aria-haspopup="menu">查看</button>
+      <button type="button" class="menu-trigger" data-menu="tools" role="menuitem" aria-haspopup="menu">工具</button>
+      <button type="button" class="menu-trigger" data-menu="help" role="menuitem" aria-haspopup="menu">帮助</button>
+    </nav>
     <span class="grow"></span>
-    <span class="top-hint">单击会话切换 · 双击标题重命名</span>
+    <span class="top-hint">单击标签切换 · 双击标题重命名 · 中键关闭</span>
     <button type="button" class="top-btn primary" id="btn-new-session">${icon("plus", 14)}新建会话</button>
   </header>
   <div class="body" id="body"></div>
@@ -62,7 +77,7 @@ app.innerHTML = `
   </footer>`;
 
 const bodyEl = document.getElementById("body")!;
-const layoutLabel = document.getElementById("layout-label")!;
+const newSessionButton = document.getElementById("btn-new-session")!;
 const statusActive = document.getElementById("status-active")!;
 const statusCount = document.getElementById("status-count")!;
 const statusTheme = document.getElementById("status-theme")!;
@@ -72,7 +87,7 @@ const ctx = {} as AppContext;
 const sessions = new Sessions();
 
 const layout = new Layout(bodyEl, [
-  { key: "sessions", title: "会话", icon: "sessions", create: () => createSessionsPane(ctx) },
+  { key: "hosts", title: "主机", icon: "host", create: () => createHostsPane(ctx) },
   { key: "history", title: "历史命令", icon: "history", create: () => createHistoryPane(ctx) },
   { key: "snippets", title: "常用命令", icon: "snippets", create: () => createSnippetsPane(ctx) },
 ]);
@@ -111,7 +126,37 @@ Object.assign(ctx, {
   editHost,
 });
 
-workspace.onNewSession = () => openHostPicker(document.getElementById("btn-new-session")!);
+workspace.onNewSession = () => openHostPicker(newSessionButton);
+// 标签右键的「重新连接」和空状态里的主机快捷键都走同一条开会话路径
+workspace.onOpenHost = (host) => void openSession(host);
+// 分屏：按同一主机再开一条独立会话（独立 SSH 连接），交给 workspace 挂到第二屏
+workspace.onCreateSessionFor = (hostId) => {
+  const host = hosts.find((item) => item.id === hostId);
+  if (!host) return null;
+  const id = sessions.create(host);
+  void sessions.connect(id, host);
+  return id;
+};
+
+/* ------------------------------------------------------------------ 终端字号 */
+
+/** 全局字号缩放：写进 ui.json，所有终端一起生效并立即重排 */
+function zoomTerm(delta: number): void {
+  const before = getPrefs().termFontSize;
+  const next = setTermFontSize(before + delta);
+  if (next === before) {
+    toast(delta > 0 ? `已经是最大字号 ${TERM_FONT_MAX}px` : `已经是最小字号 ${TERM_FONT_MIN}px`);
+    return;
+  }
+  sessions.applyFontSize(next);
+}
+
+function resetTermFont(): void {
+  const before = getPrefs().termFontSize;
+  const next = setTermFontSize(TERM_FONT_DEFAULT);
+  sessions.applyFontSize(next);
+  if (next !== before) toast(`终端字号已复位为 ${TERM_FONT_DEFAULT}px`);
+}
 
 /* ------------------------------------------------------------------ 主题 */
 
@@ -159,66 +204,324 @@ function openThemeMenu(anchor: HTMLElement): void {
   });
 }
 
-/* ------------------------------------------------------------------ 布局菜单 */
+/* ------------------------------------------------------------------ 菜单栏 */
 
-function syncLayoutUi(): void {
-  const id = matchedPreset();
-  const preset = LAYOUT_PRESETS.find((item) => item.id === id);
-  layoutLabel.textContent = preset?.name ?? "自定义";
+/**
+ * 窗格的显隐、停靠与布局不再由左侧图标栏控制，统一收进顶栏的「查看」菜单
+ * （WindTerm 式菜单栏）。菜单项的状态永远从 prefs 现算，和窗格本身、快捷键、
+ * 状态栏共用同一份数据，不会出现「菜单勾着但窗格没了」。
+ */
+type MenuId = "session" | "view" | "tools" | "help";
+
+type MenuEntry =
+  | { kind: "sep" }
+  | { kind: "head"; label: string }
+  | { kind: "note"; text: string }
+  | {
+      kind: "item";
+      label: string;
+      icon?: string;
+      accel?: string;
+      checked?: boolean;
+      disabled?: boolean;
+      run: () => void;
+    };
+
+const menuTriggers = new Map<MenuId, HTMLButtonElement>();
+let openMenu: MenuId | null = null;
+
+function sessionEntries(): MenuEntry[] {
+  const active = workspace.activeTab();
+  const focusedId = workspace.activeSessionId();
+  const record = focusedId ? sessions.get(focusedId) : undefined;
+  const canSplit = workspace.canSplitActive();
+  const split = workspace.isSplitActive();
+  return [
+    {
+      kind: "item",
+      label: "命令面板…",
+      icon: "search",
+      accel: "Ctrl+K",
+      run: () => openPalette(ctx),
+    },
+    { kind: "sep" },
+    {
+      kind: "item",
+      label: "新建会话",
+      icon: "plus",
+      accel: "Ctrl+Shift+T",
+      run: () => openHostPicker(newSessionButton),
+    },
+    { kind: "item", label: "新建主机…", icon: "host", run: () => void editHost(null) },
+    { kind: "sep" },
+    {
+      kind: "item",
+      label: "左右分屏",
+      icon: "dockRight",
+      accel: "Ctrl+Shift+D",
+      disabled: !canSplit,
+      run: () => workspace.splitActive("row"),
+    },
+    {
+      kind: "item",
+      label: "上下分屏",
+      icon: "dockBottom",
+      accel: "Ctrl+Shift+E",
+      disabled: !canSplit,
+      run: () => workspace.splitActive("column"),
+    },
+    {
+      kind: "item",
+      label: "关闭当前分屏",
+      icon: "close",
+      disabled: !split,
+      run: () => workspace.closeActivePane(),
+    },
+    { kind: "sep" },
+    {
+      kind: "item",
+      label: "重新连接",
+      icon: "refresh",
+      disabled: record?.status !== "closed",
+      run: () => void workspace.reconnectActive(),
+    },
+    {
+      kind: "item",
+      label: "关闭当前标签",
+      icon: "close",
+      accel: "Ctrl+Shift+W",
+      disabled: !active,
+      run: () => void workspace.closeActive(),
+    },
+    {
+      kind: "item",
+      label: "关闭其它标签",
+      icon: "layers",
+      disabled: !active,
+      run: () => {
+        if (active) void workspace.closeOthers(active.key);
+      },
+    },
+    { kind: "item", label: "关闭全部标签", icon: "trash", disabled: !active, run: () => void workspace.closeAll() },
+  ];
 }
 
-function openLayoutMenu(anchor: HTMLElement): void {
-  const current = matchedPreset();
+function viewEntries(): MenuEntry[] {
+  const prefs = getPrefs();
+  const preset = matchedPreset();
+  return [
+    { kind: "head", label: "窗格" },
+    {
+      kind: "item",
+      label: "主机窗格",
+      icon: "host",
+      accel: "Ctrl+Shift+B",
+      checked: prefs.panes.hosts.visible,
+      run: () => togglePane("hosts"),
+    },
+    {
+      kind: "item",
+      label: "历史命令",
+      icon: "history",
+      accel: "Ctrl+Shift+J",
+      checked: prefs.panes.history.visible,
+      run: () => togglePane("history"),
+    },
+    {
+      kind: "item",
+      label: "常用命令",
+      icon: "snippets",
+      accel: "Ctrl+Shift+K",
+      checked: prefs.panes.snippets.visible,
+      run: () => togglePane("snippets"),
+    },
+    { kind: "sep" },
+    { kind: "head", label: "布局方案" },
+    ...LAYOUT_PRESETS.map<MenuEntry>((item) => ({
+      kind: "item",
+      label: item.name,
+      icon: "layout",
+      checked: item.id === preset,
+      run: () => applyPreset(item.id),
+    })),
+    { kind: "sep" },
+    { kind: "item", label: "显示全部窗格", icon: "layers", run: () => toggleAllPanes(false) },
+    { kind: "item", label: "收起全部窗格", icon: "close", run: () => toggleAllPanes(true) },
+    { kind: "sep" },
+    { kind: "head", label: "配色主题" },
+    ...THEMES.map<MenuEntry>((theme) => ({
+      kind: "item",
+      label: theme.name,
+      icon: "palette",
+      checked: prefs.theme === theme.id,
+      run: () => setTheme(theme.id),
+    })),
+    { kind: "sep" },
+    { kind: "head", label: `终端字号 · ${prefs.termFontSize}px` },
+    {
+      kind: "item",
+      label: "放大字号",
+      icon: "plus",
+      accel: "Ctrl+=",
+      disabled: prefs.termFontSize >= TERM_FONT_MAX,
+      run: () => zoomTerm(1),
+    },
+    {
+      kind: "item",
+      label: "缩小字号",
+      icon: "minus",
+      accel: "Ctrl+-",
+      disabled: prefs.termFontSize <= TERM_FONT_MIN,
+      run: () => zoomTerm(-1),
+    },
+    {
+      kind: "item",
+      label: `复位为 ${TERM_FONT_DEFAULT}px`,
+      icon: "refresh",
+      accel: "Ctrl+0",
+      disabled: prefs.termFontSize === TERM_FONT_DEFAULT,
+      run: () => resetTermFont(),
+    },
+    { kind: "sep" },
+    {
+      kind: "item",
+      label: "在终端中查找…",
+      icon: "search",
+      accel: "Ctrl+F",
+      disabled: !workspace.activeSessionId(),
+      run: () => workspace.openFind(),
+    },
+    { kind: "note", text: "拖动窗格标题条可换停靠位、排序，或拖出成浮动窗格" },
+  ];
+}
+
+function toolsEntries(): MenuEntry[] {
+  return [
+    { kind: "item", label: "设置", icon: "gear", run: () => workspace.openSettings() },
+    { kind: "item", label: "键盘快捷键", run: () => showShortcuts() },
+    { kind: "sep" },
+    { kind: "note", text: "窗格排版、主题与历史记录保存在本机；口令只进系统密钥环" },
+  ];
+}
+
+function helpEntries(): MenuEntry[] {
+  return [{ kind: "item", label: "关于 Causeway", run: () => showAbout() }];
+}
+
+function menuEntries(id: MenuId): MenuEntry[] {
+  if (id === "session") return sessionEntries();
+  if (id === "view") return viewEntries();
+  if (id === "tools") return toolsEntries();
+  return helpEntries();
+}
+
+function entryHtml(entry: MenuEntry, index: number): string {
+  if (entry.kind === "sep") return `<div class="menu-sep"></div>`;
+  if (entry.kind === "head") return `<div class="menu-head">${escapeHtml(entry.label)}</div>`;
+  if (entry.kind === "note") return `<div class="menu-note">${escapeHtml(entry.text)}</div>`;
+  return `
+    <button type="button" class="menu-row${entry.checked ? " is-checked" : ""}" data-idx="${index}"
+      role="menuitem"${entry.disabled ? " disabled" : ""}>
+      <span class="menu-row-check">${entry.checked ? icon("check", 12) : ""}</span>
+      <span class="menu-row-icon">${entry.icon ? icon(entry.icon, 13) : ""}</span>
+      <span class="menu-row-label">${escapeHtml(entry.label)}</span>
+      ${entry.accel ? `<span class="menu-row-accel">${escapeHtml(entry.accel)}</span>` : ""}
+    </button>`;
+}
+
+function syncMenuTriggers(): void {
+  for (const [id, trigger] of menuTriggers) {
+    trigger.classList.toggle("is-open", openMenu === id);
+    trigger.setAttribute("aria-expanded", String(openMenu === id));
+  }
+}
+
+function closeMenu(): void {
+  closePopover();
+  openMenu = null;
+  syncMenuTriggers();
+}
+
+function showMenu(id: MenuId): void {
+  const trigger = menuTriggers.get(id);
+  if (!trigger) return;
+  const entries = menuEntries(id);
+
   const menu = document.createElement("div");
-  menu.className = "menu";
-  menu.innerHTML = `
-    <div class="menu-head">布局方案</div>
-    ${LAYOUT_PRESETS.map(
-      (preset) => `
-      <button type="button" class="menu-option${preset.id === current ? " active" : ""}" data-preset="${preset.id}">
-        <span class="menu-option-text">
-          <b>${escapeHtml(preset.name)}</b>
-          <small>${escapeHtml(preset.hint)}</small>
-        </span>
-        <span class="theme-check">${preset.id === current ? icon("check", 13) : ""}</span>
-      </button>`,
-    ).join("")}
-    <div class="menu-sep"></div>
-    <div class="menu-head">单个窗格</div>
-    <button type="button" class="menu-check" data-toggle="sessions">${icon("sessions", 13)}会话列表<span class="check">${
-      getPrefs().panes.sessions.visible ? icon("check", 13) : ""
-    }</span></button>
-    <button type="button" class="menu-check" data-toggle="history">${icon("history", 13)}历史命令<span class="check">${
-      getPrefs().panes.history.visible ? icon("check", 13) : ""
-    }</span></button>
-    <button type="button" class="menu-check" data-toggle="snippets">${icon("snippets", 13)}常用命令<span class="check">${
-      getPrefs().panes.snippets.visible ? icon("check", 13) : ""
-    }</span></button>
-    <div class="menu-sep"></div>
-    <button type="button" class="menu-check" data-act="show-all">${icon("layers", 13)}显示全部窗格</button>
-    <button type="button" class="menu-check" data-act="hide-all">${icon("close", 13)}收起全部窗格</button>`;
+  menu.className = "menu menubar-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = entries.map(entryHtml).join("");
 
-  popover(anchor, menu, { align: "left", width: 256 });
+  popover(trigger, menu, {
+    align: "left",
+    // 「查看」里最长的行是「复位为 13px + Ctrl+0」，留够宽度免得快捷键被切
+    width: id === "view" ? 300 : 274,
+    onClose: () => {
+      if (openMenu !== id) return;
+      openMenu = null;
+      syncMenuTriggers();
+    },
+  });
 
-  menu.querySelectorAll<HTMLElement>("[data-preset]").forEach((button) => {
-    button.addEventListener("click", () => {
-      applyPreset(button.dataset.preset as string);
-      closePopover();
+  openMenu = id;
+  syncMenuTriggers();
+
+  menu.querySelectorAll<HTMLElement>("[data-idx]").forEach((node) => {
+    node.addEventListener("click", () => {
+      const entry = entries[Number(node.dataset.idx)];
+      if (!entry || entry.kind !== "item" || entry.disabled) return;
+      closeMenu();
+      entry.run();
     });
   });
-  menu.querySelectorAll<HTMLElement>("[data-toggle]").forEach((button) => {
-    button.addEventListener("click", () => {
-      togglePane(button.dataset.toggle as "sessions" | "history" | "snippets");
-      closePopover();
-    });
+}
+
+function toggleMenu(id: MenuId): void {
+  if (openMenu === id) closeMenu();
+  else showMenu(id);
+}
+
+document.querySelectorAll<HTMLButtonElement>(".menu-trigger").forEach((trigger) => {
+  const id = trigger.dataset.menu as MenuId;
+  menuTriggers.set(id, trigger);
+  trigger.addEventListener("click", () => toggleMenu(id));
+  // 经典菜单栏行为：已经有菜单打开时，指针移到别的标题上直接切过去
+  trigger.addEventListener("pointerenter", () => {
+    if (openMenu && openMenu !== id) showMenu(id);
   });
-  menu.querySelector('[data-act="show-all"]')!.addEventListener("click", () => {
-    toggleAllPanes(false);
-    closePopover();
+});
+
+/* ------------------------------------------------------------------ 说明弹窗 */
+
+function showShortcuts(): void {
+  void dialog({
+    title: "键盘快捷键",
+    body: `
+      <div class="shortcut-grid">
+        <span>命令面板</span><b><kbd>Ctrl</kbd><kbd>K</kbd></b>
+        <span>终端内查找</span><b><kbd>Ctrl</kbd><kbd>F</kbd></b>
+        <span>字号 放大 / 缩小 / 复位</span><b><kbd>Ctrl</kbd><kbd>=</kbd> <kbd>Ctrl</kbd><kbd>-</kbd> <kbd>Ctrl</kbd><kbd>0</kbd></b>
+        <span>新建会话</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>T</kbd></b>
+        <span>左右 / 上下分屏</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>D</kbd> / <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>E</kbd></b>
+        <span>关闭当前标签 / 分屏</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>W</kbd></b>
+        <span>下一个 / 上一个标签</span><b><kbd>Ctrl</kbd><kbd>Tab</kbd> / <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Tab</kbd></b>
+        <span>主机窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>B</kbd></b>
+        <span>历史命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>J</kbd></b>
+        <span>常用命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>K</kbd></b>
+        <span>查找条内 上/下一个</span><b><kbd>Shift</kbd><kbd>Enter</kbd> / <kbd>Enter</kbd></b>
+        <span>执行命令页</span><b><kbd>Ctrl</kbd><kbd>Enter</kbd></b>
+        <span>关闭弹层 / 清空搜索</span><b><kbd>Esc</kbd></b>
+      </div>`,
+    actions: [{ label: "知道了", primary: true }],
   });
-  menu.querySelector('[data-act="hide-all"]')!.addEventListener("click", () => {
-    toggleAllPanes(true);
-    closePopover();
+}
+
+function showAbout(): void {
+  void dialog({
+    title: "关于 Causeway",
+    body: `以标签为中心的 SSH 工作台：多会话并行、命令与 SFTP 工具页、本地 MCP 服务供 AI 客户端调用。
+      <br /><br />窗格排版、主题与历史记录都保存在本机；登录口令只写入系统密钥环，不落磁盘明文。`,
+    actions: [{ label: "关闭", primary: true }],
   });
 }
 
@@ -298,7 +601,6 @@ function syncStatus(): void {
   const list = sessions.list();
   const online = list.filter((info) => info.status === "open").length;
   statusCount.textContent = `会话 ${list.length} · 在线 ${online}`;
-  syncLayoutUi();
   syncThemeUi();
 }
 
@@ -335,16 +637,7 @@ function showConfirm(request: ConfirmRequest): void {
 
 /* ------------------------------------------------------------------ 事件绑定 */
 
-document.getElementById("btn-layout")!.addEventListener("click", (event) => {
-  const anchor = event.currentTarget as HTMLElement;
-  if (isPopoverOpen(anchor)) {
-    closePopover();
-    return;
-  }
-  openLayoutMenu(anchor);
-});
-
-document.getElementById("btn-new-session")!.addEventListener("click", (event) => {
+newSessionButton.addEventListener("click", (event) => {
   openHostPicker(event.currentTarget as HTMLElement);
 });
 
@@ -356,26 +649,11 @@ statusTheme.addEventListener("click", () => {
   openThemeMenu(statusTheme);
 });
 
-const railFooter = layout.railFooter;
-railFooter.innerHTML = `
-  <button type="button" class="rail-btn" id="rail-theme" title="配色主题">${icon("palette", 17)}</button>
-  <button type="button" class="rail-btn" id="rail-settings" title="设置">${icon("gear", 17)}</button>`;
-railFooter.querySelector("#rail-theme")!.addEventListener("click", (event) => {
-  const anchor = event.currentTarget as HTMLElement;
-  if (isPopoverOpen(anchor)) {
-    closePopover();
-    return;
-  }
-  openThemeMenu(anchor);
-});
-railFooter.querySelector("#rail-settings")!.addEventListener("click", () => workspace.openSettings());
-
 sessions.onChange(() => syncStatus());
 workspace.onChange(() => syncStatus());
 
 // 布局/主题变化后顶栏与状态栏要跟着更新（窗格本身由 Layout 自己重排）
 onPrefsChange(() => {
-  syncLayoutUi();
   syncThemeUi();
 });
 
@@ -385,13 +663,69 @@ onBus("theme", () => {
   syncThemeUi();
 });
 
-window.addEventListener("resize", () => sessions.fitActive());
+window.addEventListener("resize", () => workspace.refitActive());
 
 window.addEventListener(
   "keydown",
   (event) => {
+    // Esc 优先关查找条：焦点已经回到终端时也能关掉（弹窗/菜单开着时让给它们）
+    if (
+      event.key === "Escape" &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      workspace.isFinding() &&
+      !isPopoverOpen() &&
+      !document.querySelector(".modal-mask")
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      workspace.closeFind();
+      return;
+    }
+
     const mod = event.ctrlKey || event.metaKey;
     if (!mod) return;
+
+    // 命令面板开着时键盘归面板：这里放行，避免 Ctrl+K 把自己关掉又打开
+    if (isPaletteOpen()) return;
+
+    const key = event.key.toLowerCase();
+
+    // Ctrl+K 命令面板（不带 Shift，Ctrl+Shift+K 仍是「常用命令」窗格）
+    if (key === "k" && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      openPalette(ctx);
+      return;
+    }
+
+    // Ctrl+F 终端内查找
+    if (key === "f" && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      workspace.openFind();
+      return;
+    }
+
+    // 字号缩放：Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0（不管有没有 Shift）
+    if (key === "=" || key === "+") {
+      event.preventDefault();
+      event.stopPropagation();
+      zoomTerm(1);
+      return;
+    }
+    if (key === "-" || key === "_") {
+      event.preventDefault();
+      event.stopPropagation();
+      zoomTerm(-1);
+      return;
+    }
+    if (key === "0") {
+      event.preventDefault();
+      event.stopPropagation();
+      resetTermFont();
+      return;
+    }
 
     if (event.key === "Tab") {
       event.preventDefault();
@@ -401,17 +735,18 @@ window.addEventListener(
     }
     if (!event.shiftKey) return;
 
-    const key = event.key.toLowerCase();
-    const handled = ["t", "w", "b", "j", "k"].includes(key);
+    const handled = ["t", "w", "b", "j", "k", "d", "e"].includes(key);
     if (!handled) return;
     event.preventDefault();
     event.stopPropagation();
 
-    if (key === "t") openHostPicker(document.getElementById("btn-new-session")!);
-    else if (key === "w") void workspace.closeActive();
-    else if (key === "b") togglePane("sessions");
+    if (key === "t") openHostPicker(newSessionButton);
+    else if (key === "w") workspace.closeActivePane();
+    else if (key === "b") togglePane("hosts");
     else if (key === "j") togglePane("history");
     else if (key === "k") togglePane("snippets");
+    else if (key === "d") workspace.splitActive("row");
+    else if (key === "e") workspace.splitActive("column");
   },
   true,
 );

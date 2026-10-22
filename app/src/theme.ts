@@ -7,6 +7,7 @@
  * 与已存在的 xterm 实例，不会出现「界面变亮、终端还黑着」的割裂。
  */
 
+import type { ISearchDecorationOptions } from "@xterm/addon-search";
 import type { ITheme } from "@xterm/xterm";
 
 export type ThemeId = "midnight" | "dusk" | "daylight" | "mist";
@@ -171,6 +172,33 @@ export function applyTheme(choice: ThemeChoice): ThemeId {
 
 export function terminalTheme(theme: ThemeId): ITheme {
   return { ...TERM_PALETTE[theme] };
+}
+
+/**
+ * 终端内查找的高亮配色。
+ *
+ * xterm 的装饰色只接受 #RRGGBB（不能用 CSS 变量），所以跟着主题深浅分两套：
+ * 深色底用暗金色，浅色底用亮黄，保证被高亮的文字仍然读得清。
+ */
+export function findDecorations(theme: ThemeId): ISearchDecorationOptions {
+  const light = THEMES.find((item) => item.id === theme)?.scheme === "light";
+  return light
+    ? {
+        matchBackground: "#ffe08a",
+        matchBorder: "#e0a800",
+        matchOverviewRuler: "#e0a800",
+        activeMatchBackground: "#ffb020",
+        activeMatchBorder: "#b46a00",
+        activeMatchColorOverviewRuler: "#b46a00",
+      }
+    : {
+        matchBackground: "#4a3c12",
+        matchBorder: "#8a6a10",
+        matchOverviewRuler: "#8a6a10",
+        activeMatchBackground: "#8a6a10",
+        activeMatchBorder: "#d9a520",
+        activeMatchColorOverviewRuler: "#d9a520",
+      };
 }
 
 export function themeMeta(choice: ThemeChoice): ThemeMeta {

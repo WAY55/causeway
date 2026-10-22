@@ -2,7 +2,7 @@
    Causeway 界面样式
    1. 设计令牌（四套主题 + 跟随系统）
    2. 基础与通用控件
-   3. 外壳：顶栏 / 图标栏 / 停靠区 / 舞台 / 标签栏 / 状态栏
+   3. 外壳：顶栏（菜单栏） / 停靠区 / 舞台 / 标签栏 / 状态栏
    4. 窗格与列表
    5. 菜单、对话框、提示
    6. 工具页（命令 / SFTP / 隧道 / 设置）
@@ -17,8 +17,7 @@
   --radius-xs: 4px;
   --topbar-h: 48px;
   --statusbar-h: 26px;
-  --rail-w: 46px;
-  --tabbar-h: 36px;
+  --tabbar-h: 38px;
   --pane-head-h: 34px;
   --font-ui: -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei",
     system-ui, sans-serif;
@@ -322,6 +321,21 @@ textarea::placeholder {
   color: var(--text-3);
 }
 
+/*
+ * 自动填充兜底：输入框已在 desktop.ts 里统一打了 autocomplete="off"，
+ * 但 WebView 偶尔还是会强刷一层系统底色（蓝/黄），把主题打穿。这里用内阴影盖住。
+ */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+textarea:-webkit-autofill,
+textarea:-webkit-autofill:hover,
+textarea:-webkit-autofill:focus {
+  -webkit-text-fill-color: var(--text);
+  -webkit-box-shadow: 0 0 0 100px var(--panel-2) inset;
+  caret-color: var(--text);
+}
+
 textarea {
   font-family: var(--font-mono);
   font-size: 12.5px;
@@ -517,71 +531,48 @@ body.resizing-row * {
 }
 
 .body {
+  position: relative; /* 浮动窗格层与拖拽落点都相对这一块计算 */
   flex: 1;
+  min-width: 0;
   min-height: 0;
   display: flex;
+  /* 兜底：任何情况下都不让内容溢出到窗口外被硬切 */
+  overflow: hidden;
 }
 
-/* 图标栏 */
-.rail {
-  flex: none;
-  width: var(--rail-w);
+/* 菜单栏：窗格显隐、布局、主题的唯一入口（替代原来的左侧图标栏） */
+.menubar {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 4px;
-  padding: 8px 0 6px;
-  background: var(--panel);
-  border-right: 1px solid var(--border);
+  gap: 1px;
+  margin-left: 6px;
+  user-select: none;
 }
 
-.rail-group,
-.rail-foot {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
-  width: 100%;
-}
-
-.rail-grow {
-  flex: 1;
-}
-
-.rail-btn {
-  position: relative;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: var(--radius-md);
+.menu-trigger {
+  height: 26px;
+  padding: 0 10px;
+  border: none;
   background: transparent;
-  border-color: transparent;
-  color: var(--text-3);
+  color: var(--text-2);
+  font-size: 12.5px;
+  border-radius: var(--radius-xs);
+  transition: background var(--dur) ease, color var(--dur) ease;
 }
 
-.rail-btn:hover {
+.menu-trigger:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.rail-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.rail-btn.active::before {
-  content: "";
-  position: absolute;
-  left: -7px;
-  top: 7px;
-  bottom: 7px;
-  width: 2px;
-  border-radius: 0 2px 2px 0;
-  background: var(--accent);
+.menu-trigger.is-open {
+  background: var(--panel-3);
+  color: var(--text);
 }
 
 /* 停靠区 */
 .dock {
+  position: relative; /* 拖拽插入线以此为定位基准 */
   flex: none;
   display: flex;
   flex-direction: column;
@@ -601,6 +592,16 @@ body.resizing-row * {
 
 .dock-right {
   border-left: 1px solid var(--border);
+}
+
+/* 侧栏宽度上限：窗口变窄时按比例让位，避免两侧栏加起来撑爆 .body
+   导致右侧窗格被裁掉（文字显示不全就是这种溢出） */
+.dock-left,
+.dock-right {
+  /* 允许让位：窗口不够宽时收缩侧栏，而不是把右侧窗格顶出可视区 */
+  flex: 0 1 auto;
+  min-width: 132px;
+  max-width: 40%;
 }
 
 .dock-bottom {
@@ -649,24 +650,25 @@ body.resizing-row * {
   background: var(--bg-sunken);
 }
 
-/* 标签栏 */
+/* 标签栏（浏览器式页签：活动标签与下方内容连成一片） */
 .tabbar {
   flex: none;
   height: var(--tabbar-h);
   display: flex;
-  align-items: stretch;
-  background: var(--panel);
+  align-items: flex-end;
+  padding-left: 6px;
+  background: var(--panel-2);
   border-bottom: 1px solid var(--border);
 }
 
-.tabbar.is-empty {
-  display: none;
-}
-
 .tabs {
+  position: relative;
   flex: 1;
+  min-width: 0;
   display: flex;
-  align-items: stretch;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 5px 8px 0;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -678,13 +680,16 @@ body.resizing-row * {
 
 .tab {
   position: relative;
+  flex: 0 1 190px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-width: 0;
+  gap: 6px;
+  min-width: 104px;
   max-width: 220px;
-  padding: 0 6px 0 11px;
-  border-right: 1px solid var(--border);
+  height: 31px;
+  padding: 0 5px 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
   color: var(--text-2);
   cursor: pointer;
   user-select: none;
@@ -696,19 +701,19 @@ body.resizing-row * {
   color: var(--text);
 }
 
+/* 活动标签：底色与终端一致，底边压住标签栏分隔线，形成「属于这一页」的页签感 */
 .tab.active {
-  background: var(--bg-sunken);
+  margin-bottom: -1px;
+  height: 32px;
+  background: var(--term-bg);
+  border-color: var(--border);
+  border-bottom-color: var(--term-bg);
   color: var(--text);
+  box-shadow: inset 0 2px 0 var(--accent);
 }
 
-.tab.active::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  background: var(--accent);
+.tab.is-closed {
+  color: var(--text-3);
 }
 
 .tab-title {
@@ -751,6 +756,16 @@ body.resizing-row * {
   color: var(--accent);
 }
 
+.tab-split {
+  display: flex;
+  flex: none;
+  color: var(--text-3);
+}
+
+.tab.active .tab-split {
+  color: var(--accent);
+}
+
 .tab-dot {
   width: 7px;
   height: 7px;
@@ -790,11 +805,77 @@ body.resizing-row * {
 
 .tabbar-actions {
   flex: none;
+  align-self: stretch;
   display: flex;
   align-items: center;
   gap: 2px;
   padding: 0 6px;
   border-left: 1px solid var(--border);
+}
+
+/* 新建标签按钮：放在标签条右端，标签再多也总是点得到 */
+.tab-add {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+}
+
+.tab-add:hover {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.tabbar.is-empty .tabbar-actions .icon-btn {
+  opacity: 0.45;
+}
+
+/* 「所有标签」下拉里的单行 */
+.tab-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.tab-menu-row:hover {
+  background: var(--hover);
+}
+
+.tab-menu-row.active {
+  background: var(--active);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.tab-menu-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.tab-menu-row .icon-btn {
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  min-height: 18px;
+  padding: 0;
+  justify-content: center;
+  opacity: 0;
+}
+
+.tab-menu-row:hover .icon-btn {
+  opacity: 1;
 }
 
 /* 舞台内容 */
@@ -810,15 +891,93 @@ body.resizing-row * {
   inset: 0;
 }
 
-.term-item {
+/*
+ * 一个终端标签 = 一个 .term-view；分屏时里面并排两个 .term-slot，
+ * 每个 slot 装一个独立会话的 xterm。xterm 实例只在创建时挂载，切标签只切
+ * .is-active（display），所以后台会话的输出不会丢。
+ */
+.term-view {
   position: absolute;
   inset: 0;
   display: none;
-  padding: 8px 4px 4px 10px;
 }
 
-.term-item.active {
-  display: block;
+.term-view.is-active {
+  display: flex;
+}
+
+.term-view.split-row {
+  flex-direction: row;
+}
+
+.term-view.split-column {
+  flex-direction: column;
+}
+
+.term-slot {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+.term-view.split-row > .term-slot + .term-slot {
+  border-left: 1px solid var(--border-strong);
+}
+
+.term-view.split-column > .term-slot + .term-slot {
+  border-top: 1px solid var(--border-strong);
+}
+
+/* 分屏角标：平时淡着不抢视线，指到哪一屏就显出来 */
+.term-slot-head {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  padding: 0 2px 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.4;
+  transition: opacity var(--dur) ease, border-color var(--dur) ease;
+}
+
+.term-slot-head[hidden] {
+  display: none;
+}
+
+.term-slot:hover > .term-slot-head,
+.term-slot.is-focused > .term-slot-head {
+  opacity: 1;
+}
+
+.term-slot.is-focused > .term-slot-head {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* 查找条浮在右上角时让开位置，避免和分屏角标叠在一起 */
+.stage-main.is-finding .term-slot-head {
+  top: 42px;
+}
+
+.term-slot-head .icon-btn {
+  width: 18px;
+  height: 18px;
+}
+
+.term-item {
+  position: absolute;
+  inset: 0;
+  padding: 8px 4px 4px 10px;
 }
 
 .term-item .xterm {
@@ -828,6 +987,57 @@ body.resizing-row * {
 .term-item .xterm-viewport {
   background: transparent !important;
   scrollbar-width: thin;
+}
+
+/* 终端内查找条：浮在右上角，不挤占终端行数 */
+.find-bar {
+  position: absolute;
+  top: 8px;
+  right: 14px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px 4px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+}
+
+.find-bar[hidden] {
+  display: none;
+}
+
+.find-icon {
+  display: flex;
+  color: var(--text-3);
+}
+
+.find-bar input {
+  width: 176px;
+  height: 24px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+}
+
+.find-bar input:focus {
+  box-shadow: none;
+  background: transparent;
+}
+
+.find-count {
+  min-width: 48px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.find-count.is-empty {
+  color: var(--danger);
 }
 
 .tool-host {
@@ -1025,20 +1235,142 @@ body.resizing-row * {
   min-width: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  /* 折叠/展开时高度平滑变化；拖动高度分隔条时临时关掉（见 body.resizing-panes） */
+  transition: flex-grow 0.16s ease, flex-basis 0.16s ease;
 }
 
-.pane + .pane {
+/* 侧栏里每个窗格都自带一条上边框，用 :first-of-type 去掉最上面那条。
+   不要用 `.pane + .pane`：两个展开窗格之间会插入 .pane-resizer（div），
+   相邻选择器随之失效，下窗格的上边框会在拖拽/展开多个窗格后整条消失。
+   也不要把边框画在 .pane-resizer 上——那根 9px 的分隔条会盖住它。 */
+.dock-left > .pane,
+.dock-right > .pane {
   border-top: 1px solid var(--border);
+}
+
+.dock-left > .pane:first-of-type,
+.dock-right > .pane:first-of-type {
+  border-top-color: transparent;
+}
+
+/* 侧栏：折叠后只留 34px 标题条，内容随高度收起（不是 display:none，才能动画） */
+.pane.collapsed {
+  flex: 0 0 var(--pane-head-h);
+}
+
+.pane.collapsed .pane-body {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pane-body {
+  transition: opacity 0.12s ease;
+}
+
+/* 拖动窗格高度时禁止过渡，避免跟手迟滞 */
+body.resizing-panes .pane {
+  transition: none;
+}
+
+/* 两个展开窗格之间的高度分隔条：不吃布局空间，只在悬停时显形 */
+.pane-resizer {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  height: 9px;
+  margin: -4px 0;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+/* 悬停时在分隔线上方 1px 画一根可抓的短横条。
+   不能压在窗格的上边框上（top:3px 的旧写法正好盖住它），所以放在边框上方。 */
+.pane-resizer::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 1px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--dur) ease;
+}
+
+.pane-resizer:hover::after,
+body.resizing-panes .pane-resizer::after {
+  opacity: 0.75;
+}
+
+/* 拖高度时的提示条：贴在下方窗格标题条的下沿，只占一行、宽度随内容收，
+   不盖住窗格主体内容；松手后连同 .is-on 一起淡出移除 */
+.pane-height-hint {
+  position: absolute;
+  left: 8px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  max-width: calc(100% - 16px);
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 10.5px;
+  line-height: 18px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-3px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.pane-height-hint.is-on {
+  opacity: 1;
+  transform: none;
+}
+
+/* 折叠箭头只在「侧栏 + 同区多窗格」时出现 */
+.pane-collapse {
+  display: none;
+  color: var(--text-3);
+}
+
+.dock.multi .pane-collapse {
+  display: flex;
 }
 
 .pane-head {
   flex: none;
   height: var(--pane-head-h);
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 0 6px 0 10px;
   color: var(--text-3);
+  overflow: hidden;
+}
+
+/* 标题条右侧的角标 / 动作按钮永远不参与压缩 */
+.pane-head > .pane-badge,
+.pane-head > .pane-icon,
+.pane-head > .pane-collapse,
+.pane-head > .icon-btn,
+.pane-head > .pane-actions {
+  flex: none;
+}
+
+/* 侧栏里标题条本身就是折叠开关 */
+.dock.multi .pane-head {
+  cursor: pointer;
+  user-select: none;
 }
 
 .pane-icon {
@@ -1047,11 +1379,14 @@ body.resizing-row * {
 }
 
 .pane-title {
+  min-width: 0;
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.03em;
   color: var(--text-2);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pane-badge {
@@ -1109,6 +1444,339 @@ body.resizing-row * {
   flex-direction: column;
 }
 
+/* ---------------------------------------------------- 底部标签面板 */
+
+/* 两个以上窗格共用一条标签栏；单个窗格时标签条隐藏，退回经典「标题+内容」 */
+.dock-bottom.has-tabs .pane-head {
+  display: none;
+}
+
+.dock-bottom .pane {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.bottom-strip {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 4px 0 6px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.bottom-tabs {
+  position: relative; /* 标签插入线以此为定位基准 */
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.bottom-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.bottom-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 5px 0 9px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.bottom-tab:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.bottom-tab.active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+.bottom-tab-icon {
+  display: flex;
+  color: var(--text-3);
+}
+
+.bottom-tab.active .bottom-tab-icon {
+  color: var(--accent);
+}
+
+.bottom-tab-count {
+  min-width: 15px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--panel-3);
+  color: var(--text-3);
+  font-size: 9.5px;
+  line-height: 14px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.bottom-tab .tab-close {
+  opacity: 0;
+}
+
+.bottom-tab:hover .tab-close {
+  opacity: 1;
+}
+
+/* 活动标签的动作按钮（清空 / 新增）挂在标签条右端 */
+.bottom-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 0 2px;
+}
+
+/* ---------------------------------------------------- 浮动窗格 */
+
+.float-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none; /* 层本身不挡操作，只有窗格本体接收事件 */
+}
+
+.pane.in-float {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  pointer-events: auto;
+}
+
+.pane.in-float + .pane.in-float {
+  border-top: none;
+}
+
+.pane.in-float .pane-head {
+  cursor: grab;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  touch-action: none;
+}
+
+.pane.in-float .pane-head:active {
+  cursor: grabbing;
+}
+
+.pane.in-float .pane-actions,
+.pane.in-float .pane-head > .icon-btn {
+  opacity: 1;
+}
+
+/* 浮动窗格不折叠 */
+.pane.in-float.collapsed .pane-body {
+  display: flex;
+}
+
+.float-resize {
+  display: none;
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  z-index: 2;
+  touch-action: none;
+}
+
+.pane.in-float .float-resize {
+  display: block;
+}
+
+.float-resize::before {
+  content: "";
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid var(--text-3);
+  border-bottom: 2px solid var(--text-3);
+  border-bottom-right-radius: 2px;
+  opacity: 0.7;
+}
+
+/* ---------------------------------------------------- 窗格拖拽反馈 */
+
+/* 拖拽中的整个界面：抓住感 */
+body.pane-dragging,
+body.pane-dragging * {
+  cursor: grabbing !important;
+}
+
+/* 跟随光标的幽灵卡片 */
+.drag-ghost {
+  position: fixed;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-md);
+  background: var(--panel-3);
+  border: 1px solid var(--accent);
+  color: var(--text);
+  font-size: 12px;
+  /* 任何情况下都保持完整尺寸：不换行、不被父级/窗口挤窄 */
+  white-space: nowrap;
+  flex: none;
+  max-width: none;
+  box-shadow: var(--shadow);
+  pointer-events: none;
+  will-change: left, top;
+}
+
+/* 指向光标的小箭头：贴着指针那一侧，跟着翻转方向 */
+.drag-ghost::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  width: 6px;
+  height: 10px;
+  transform: translateY(-50%);
+  background: var(--panel-3);
+}
+
+.drag-ghost[data-side="right"]::before {
+  left: -5px;
+  clip-path: polygon(100% 0, 0 50%, 100% 100%);
+}
+
+.drag-ghost[data-side="left"]::before {
+  right: -5px;
+  clip-path: polygon(0 0, 100% 50%, 0 100%);
+}
+
+/* 拖拽中的源窗格：只淡化标题条与内容，外框（含上边框）保持不透明，
+   否则一拖起来窗格轮廓和分隔线就跟着变淡、看起来像"边框没了"。
+   注意 .drag-source 加在 .pane-head 上（它是拖拽手柄），不在 .pane 上。 */
+.pane-head.drag-source,
+.pane-head.drag-source ~ .pane-body {
+  opacity: 0.4;
+}
+
+/* -------------------------------------------------- 拖拽落点提示层 */
+
+/* 拖拽期间铺在 .body 上的虚线层：四个区域同时标出来，落点用 active 高亮 */
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+}
+
+.drop-zone {
+  position: absolute;
+  border: 1px dashed var(--accent);
+  border-radius: var(--radius-sm);
+  opacity: 0.5;
+  transition: opacity 0.12s ease, border-color 0.12s ease, background-color 0.12s ease,
+    left 0.12s ease, top 0.12s ease, width 0.12s ease, height 0.12s ease;
+}
+
+/* 空停靠位：静止时只是贴着边缘的一条窄带 */
+.drop-zone.is-future {
+  opacity: 0.38;
+}
+
+/* 区域名标签：只有成为落点时才出现，固定在区域右下角（不跟鼠标），
+   避开窗格标题条和底部的按钮区 */
+.drop-zone::before {
+  content: attr(data-label);
+  position: absolute;
+  right: 8px;
+  bottom: 6px;
+  left: auto;
+  max-width: calc(100% - 16px);
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-3);
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 15px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.drop-zone.is-active {
+  opacity: 1;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.drop-zone.is-active::before {
+  opacity: 1;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-contrast);
+  box-shadow: var(--shadow-sm);
+}
+
+/* 浮动落点：固定画在将来窗口的位置和尺寸上，松手即生效、不留残影。
+   边框比区域虚线更粗，叠在已经高亮的舞台上也一眼能认出来 */
+.float-placeholder {
+  position: absolute;
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  box-shadow: var(--shadow-sm);
+}
+
+/* 侧栏内两条窗格之间的插入线 */
+.drop-line {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  z-index: 3;
+  pointer-events: none;
+}
+
+/* 底部标签条里的插入线（竖的） */
+.drop-line-v {
+  top: 4px;
+  bottom: 4px;
+  left: auto;
+  right: auto;
+  width: 2px;
+  height: auto;
+}
+
 .pane-tools {
   flex: none;
   display: flex;
@@ -1135,50 +1803,15 @@ body.resizing-row * {
 }
 
 .pane-empty {
+  max-width: 100%;
   padding: 18px 10px;
   color: var(--text-3);
   font-size: 11.5px;
-  line-height: 1.7;
+  line-height: 1.8;
   text-align: center;
-}
-
-/* 分段控件 */
-.seg {
-  display: flex;
-  gap: 2px;
-  padding: 2px;
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-}
-
-.seg button {
-  flex: 1;
-  height: 22px;
-  padding: 0 6px;
-  gap: 4px;
-  border: none;
-  background: transparent;
-  color: var(--text-3);
-  font-size: 11.5px;
-  border-radius: var(--radius-xs);
-}
-
-.seg button:hover {
-  background: transparent;
-  color: var(--text);
-}
-
-.seg button.active {
-  background: var(--panel);
-  color: var(--text);
-  box-shadow: var(--shadow-sm);
-}
-
-.seg-count {
-  font-size: 10px;
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
+  /* 窄窗格里长文案（含「」书名号串）必须能断行，不然会被裁掉 */
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* 搜索框 */
@@ -1260,8 +1893,7 @@ body.resizing-row * {
   opacity: 1;
 }
 
-.host-row,
-.session-row {
+.host-row {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1272,19 +1904,30 @@ body.resizing-row * {
   transition: background var(--dur) ease;
 }
 
-.host-row:hover,
-.session-row:hover {
+.host-row:hover {
   background: var(--hover);
 }
 
-.session-row.active {
-  background: var(--active);
-  border-color: transparent;
-  box-shadow: inset 2px 0 0 var(--accent);
+/* 主机行尾的在线会话数：会话列表撤掉后用它替代「哪台机器连着」 */
+.host-live {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
 }
 
-.session-row.closed {
-  opacity: 0.72;
+.host-live i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .avatar {
@@ -1332,8 +1975,6 @@ body.resizing-row * {
 }
 
 .host-row:hover .row-actions,
-.session-row:hover .row-actions,
-.session-row.active .row-actions,
 .cmd-row:hover .row-actions,
 .snippet-card:hover .row-actions {
   opacity: 1;
@@ -1359,15 +2000,18 @@ body.resizing-row * {
   min-width: 0;
 }
 
+/* 命令文本宁可折行也不硬切：窄窗格里被省略号吃掉一半内容反而没法用 */
 .cmd-text {
-  display: block;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text);
   line-height: 1.55;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .cmd-meta {
@@ -1406,6 +2050,7 @@ body.resizing-row * {
 /* 常用命令卡片 */
 .snippet-card {
   display: flex;
+  min-width: 0;
   flex-direction: column;
   gap: 4px;
   padding: 8px 8px 6px;
@@ -1426,10 +2071,12 @@ body.resizing-row * {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   min-height: 16px;
 }
 
 .snippet-name {
+  min-width: 0;
   font-size: 12px;
   font-weight: 500;
   overflow: hidden;
@@ -1454,9 +2101,9 @@ body.resizing-row * {
   background: var(--bg-sunken);
   border-radius: var(--radius-xs);
   padding: 4px 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  /* 命令整条折行显示，窄窗格里不再被省略号截断 */
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .snippet-actions {
@@ -1563,6 +2210,98 @@ body.resizing-row * {
   height: 1px;
   margin: 5px 4px;
   background: var(--border);
+}
+
+.menu-note {
+  margin: 6px 4px 2px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
+/* 菜单栏下拉项：勾选列 + 图标 + 标签 + 快捷键，四列对齐 */
+.menubar-menu {
+  padding: 5px;
+}
+
+.menu-row {
+  gap: 8px;
+  padding: 0 9px 0 6px;
+  min-height: 28px;
+}
+
+.menu-row-check {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+}
+
+.menu-row-icon {
+  flex: none;
+  display: flex;
+  color: var(--text-3);
+}
+
+.menu-row.is-checked {
+  color: var(--text);
+}
+
+.menu-row.is-checked .menu-row-icon {
+  color: var(--accent);
+}
+
+.menu-row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-row-accel {
+  flex: none;
+  color: var(--text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.menu-row[disabled] {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+/* 快捷键说明表 */
+.shortcut-grid {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 7px 18px;
+  align-items: center;
+  margin: 2px 0 6px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.shortcut-grid b {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-weight: 400;
+  color: var(--text);
+}
+
+.dock-option-icon {
+  display: flex;
+  flex: none;
+  color: var(--text-2);
+}
+
+.menu-option.active .dock-option-icon {
+  color: var(--accent);
 }
 
 .menu-option,
@@ -1978,6 +2717,193 @@ table.list td.num {
 /* 窄窗让步 */
 @media (max-width: 1100px) {
   .top-hint {
+    display: none;
+  }
+}
+
+/* ---------------------------------------------------- 7. 命令面板（Ctrl+K） */
+
+.palette-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 11vh 16px 16px;
+  background: var(--overlay);
+  backdrop-filter: blur(2px);
+}
+
+.palette {
+  display: flex;
+  flex-direction: column;
+  width: min(660px, 100%);
+  max-height: min(560px, 74vh);
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.palette-input {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.palette-search {
+  display: flex;
+  color: var(--text-3);
+}
+
+.palette-input input {
+  flex: 1;
+  height: 26px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 14px;
+}
+
+.palette-input input:focus {
+  background: transparent;
+  box-shadow: none;
+}
+
+.palette-list {
+  flex: 1;
+  min-height: 0;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.palette-group {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 8px 4px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
+.palette-row {
+  display: flex;
+  width: 100%;
+  height: auto;
+  gap: 9px;
+  align-items: flex-start;
+  justify-content: flex-start;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  text-align: left;
+}
+
+.palette-row:hover {
+  border-color: transparent;
+  background: var(--hover);
+}
+
+.palette-row.is-active {
+  border-color: transparent;
+  background: var(--active);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.palette-row-icon {
+  display: flex;
+  flex: none;
+  padding-top: 2px;
+  color: var(--text-3);
+}
+
+.palette-row.is-active .palette-row-icon {
+  color: var(--accent);
+}
+
+.palette-row-text {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.palette-row-text b {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-row-text small {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-row-hint {
+  flex: none;
+  color: var(--text-3);
+  font-size: 10px;
+  padding-top: 2px;
+}
+
+.palette-row mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.palette-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 30px 12px;
+  color: var(--text-2);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.palette-empty span {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.palette-foot {
+  display: flex;
+  flex: none;
+  gap: 14px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.palette-foot span {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+@media (max-width: 720px) {
+  .palette-mask {
+    padding-top: 6vh;
+  }
+
+  .palette-foot span:last-child {
     display: none;
   }
 }

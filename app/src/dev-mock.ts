@@ -22,6 +22,14 @@ const listeners = new Map<string, Set<number>>();
 let callbackSeq = 1;
 let eventSeq = 1;
 
+/** UTF-8 安全的 base64：btoa 只吃 Latin-1，中文/符号输出会直接抛错 */
+function toBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
 function emit(event: string, payload: unknown): void {
   const ids = listeners.get(event);
   if (!ids) return;
@@ -211,6 +219,8 @@ export function installMockBackend(): void {
   };
 
   const shellTimers = new Map<string, number[]>();
+  /** 每个会话的当前输入行：mock 也要像真 shell 那样等回车才执行 */
+  const lineBuffers = new Map<string, string>();
 
   const internals: TauriInternals = {
     transformCallback(callback, once) {
@@ -308,9 +318,9 @@ export function installMockBackend(): void {
               emit("session:status", { sessionId, status: "open", message: "", session: target });
               emit("ssh:data", {
                 sessionId,
-                data: btoa(`Welcome to mock Ubuntu 24.04 LTS (GNU/Linux 6.8.0 x86_64)\r\n\r\n`),
+                data: toBase64(`Welcome to mock Ubuntu 24.04 LTS (GNU/Linux 6.8.0 x86_64)\r\n\r\n`),
                 });
-              emit("ssh:data", { sessionId, data: btoa(prompt(host)) });
+              emit("ssh:data", { sessionId, data: toBase64(prompt(host)) });
             }, 320),
           );
           shellTimers.set(sessionId, timers);
@@ -321,12 +331,36 @@ export function installMockBackend(): void {
           const text = atob(a.data as unknown as string);
           const session = state.sessions.find((item) => item.id === sessionId);
           if (!session) return null;
-          if (text.includes("\r")) {
-            const command = text.replace(/\r/g, "").trim();
-            emit("ssh:data", { sessionId, data: btoa(`\r\n${fakeOutput(command)}\r\n${prompt(state.hosts.find((h) => h.id === session.hostId))}`) });
-          } else {
-            emit("ssh:data", { sessionId, data: btoa(text) });
+          const host = state.hosts.find((h) => h.id === session.hostId);
+          let buffer = lineBuffers.get(sessionId) ?? "";
+          let echo = "";
+          for (const ch of text) {
+            if (ch === "\r") {
+              const command = buffer.trim();
+              buffer = "";
+              emit("ssh:data", {
+                sessionId,
+                data: toBase64(`${echo}\r\n${fakeOutput(command)}\r\n${prompt(host)}`),
+              });
+              echo = "";
+            } else if (ch === "\n") {
+              // 换行由 \r 统一处理，避免空行多一次提示符
+            } else if (ch === "\x7f" || ch === "\b") {
+              if (buffer.length) {
+                buffer = buffer.slice(0, -1);
+                echo += "\b \b";
+              }
+            } else if (ch === "\x03") {
+              buffer = "";
+              echo += "^C";
+            } else {
+              buffer += ch;
+              echo += ch;
+            }
           }
+          lineBuffers.set(sessionId, buffer);
+          // 键入过程即时回显（真实终端由远端回显，这里必须自己补）
+          if (echo) emit("ssh:data", { sessionId, data: toBase64(echo) });
           return null;
         }
         case "shell_resize":
@@ -335,6 +369,7 @@ export function installMockBackend(): void {
           const sessionId = a.sessionId as unknown as string;
           shellTimers.get(sessionId)?.forEach((timer) => window.clearTimeout(timer));
           shellTimers.delete(sessionId);
+          lineBuffers.delete(sessionId);
           state.sessions = state.sessions.filter((item) => item.id !== sessionId);
           return null;
         }
@@ -437,6 +472,18 @@ export function installMockBackend(): void {
   };
 
   (window as unknown as { __TAURI_INTERNALS__: TauriInternals }).__TAURI_INTERNALS__ = internals;
+  // @tauri-apps/api 在 unlisten 时会先调这个事件层内部对象，缺了它每次重启
+  // 都会抛 "reading 'unregisterListener'"（真实 Tauri 里由事件插件注入）
+  (
+    window as unknown as {
+      __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: (event: string, eventId: number) => void };
+    }
+  ).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(event, eventId) {
+      listeners.get(event)?.delete(eventId);
+      callbacks.delete(eventId);
+    },
+  };
 }
 
 function prompt(host?: { username?: string; host?: string; name?: string }): string {
@@ -456,7 +503,8 @@ function fakeOutput(command: string): string {
   }
   if (command.startsWith("ls")) return "app  dist  docs  node_modules  package.json  src";
   if (command.includes("systemctl")) {
-    return "● nginx.service - A high performance web server\r\n     Loaded: loaded (/lib/systemd/system/nginx.service)\r\n     Active: active (running) since Tue 2026-10-21 09:02:11 CST";
+    // 只用 Latin-1 字符：mock 用 btoa 打包输出，非 Latin-1（如 ●）会直接抛错
+    return "* nginx.service - A high performance web server\r\n     Loaded: loaded (/lib/systemd/system/nginx.service)\r\n     Active: active (running) since Tue 2026-10-21 09:02:11 CST";
   }
   if (command.startsWith("ps")) {
     return "USER  PID %CPU %MEM COMMAND\r\nroot  812 12.4  3.1 nginx: worker process\r\ndeploy 4417 4.2 0.6 node server.js";

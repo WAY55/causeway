@@ -9,6 +9,7 @@
  */
 
 import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
@@ -25,16 +26,16 @@ import {
 import { getPrefs } from "./prefs";
 import { pushHistory } from "./stores/history";
 import { resolveTheme, terminalTheme } from "./theme";
-import { errorText, toast } from "./ui";
+import { dialog, errorText, escapeHtml, toast } from "./ui";
 
 const FONT_FAMILY = 'ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace';
-const FONT_SIZE = 13;
 
 interface TermEntry {
   id: string;
   el: HTMLDivElement;
   term: Terminal;
   fit: FitAddon;
+  search: SearchAddon;
   tracker: LineTracker;
   /** 断开提示只写一次 */
   notified: boolean;
@@ -82,6 +83,13 @@ class LineTracker {
   }
 }
 
+/** 剪贴板文本的行数（忽略结尾换行，纯空白视为 0 行） */
+function countPasteLines(text: string): number {
+  const normalized = text.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+  if (!normalized.trim()) return 0;
+  return normalized.split("\n").length;
+}
+
 export class Sessions {
   private records = new Map<string, SessionInfo>();
   private order: string[] = [];
@@ -91,6 +99,8 @@ export class Sessions {
   private listeners = new Set<Listener>();
   private disposers: Array<() => void> = [];
   private observer: ResizeObserver | null = null;
+  /** 用户点了「本次会话不再提示」的会话（只活在内存里，重开窗口就恢复提醒） */
+  private pasteQuiet = new Set<string>();
 
   async init(): Promise<void> {
     this.disposers.push(
@@ -242,6 +252,7 @@ export class Sessions {
     entry?.el.remove();
     this.terms.delete(id);
     this.records.delete(id);
+    this.pasteQuiet.delete(id);
     this.order = this.order.filter((item) => item !== id);
     if (this.activeId === id) {
       this.activeId = this.order[Math.min(index, this.order.length - 1)] ?? null;
@@ -278,8 +289,37 @@ export class Sessions {
     for (const entry of this.terms.values()) entry.term.options.theme = palette;
   }
 
+  /** 字号变更后统一应用并重排（会话不断开，后端 reshell 也不需要） */
+  applyFontSize(size: number): void {
+    for (const entry of this.terms.values()) {
+      entry.term.options.fontSize = size;
+      // 字号变了行列数就变了，必须重新 fit 并同步给远端 pty
+      if (entry.el.offsetParent) this.fit(entry.id);
+    }
+  }
+
   fitActive(): void {
     if (this.activeId) this.fit(this.activeId);
+  }
+
+  /** 把键盘焦点还给当前会话（命令面板关闭、填入命令之后用） */
+  focusActive(): void {
+    if (this.activeId) this.terms.get(this.activeId)?.term.focus();
+  }
+
+  /** 分屏时一次 fit 一个标签里的所有会话（隐藏的会被跳过） */
+  fitMany(ids: string[]): void {
+    for (const id of ids) this.fit(id);
+  }
+
+  /** 终端实例对应的挂载点：由 Workspace 决定放进哪个分屏容器 */
+  termElement(id: string): HTMLElement | undefined {
+    return this.terms.get(id)?.el;
+  }
+
+  /** 查找条用：拿到某个会话的搜索能力 */
+  searchAddon(id: string): SearchAddon | undefined {
+    return this.terms.get(id)?.search;
   }
 
   private fit(id: string): void {
@@ -299,20 +339,43 @@ export class Sessions {
 
     const term = new Terminal({
       fontFamily: FONT_FAMILY,
-      fontSize: FONT_SIZE,
+      fontSize: getPrefs().termFontSize,
       lineHeight: 1.24,
       cursorBlink: true,
       scrollback: 10000,
       theme: terminalTheme(resolveTheme(getPrefs().theme)),
-      allowProposedApi: false,
+      // 查找高亮用的是 decoration（xterm 里仍标记为 proposed），
+      // 这个开关只影响我们自己创建实例的行为，不放宽任何外部输入
+      allowProposedApi: true,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
+    const search = new SearchAddon();
+    term.loadAddon(search);
     term.open(el);
     this.pool?.appendChild(el);
 
-    const entry: TermEntry = { id, el, term, fit, tracker: new LineTracker(), notified: false };
+    const entry: TermEntry = {
+      id,
+      el,
+      term,
+      fit,
+      search,
+      tracker: new LineTracker(),
+      notified: false,
+    };
     this.terms.set(id, entry);
+
+    // 分屏后点哪一半就把焦点给哪一半；也保证状态栏、标签标题跟着切换
+    el.addEventListener(
+      "pointerdown",
+      () => {
+        if (this.activeId !== id) this.activate(id);
+      },
+      true,
+    );
+
+    this.guardPaste(entry);
 
     term.writeln(`\x1b[2m正在连接 ${host.username}@${host.host}:${host.port} …\x1b[0m`);
 
@@ -337,6 +400,46 @@ export class Sessions {
     });
 
     return entry;
+  }
+
+  /**
+   * 多行粘贴确认。
+   *
+   * 在终端容器的捕获阶段拦下 paste：xterm 默认会把整段文本直接灌进 pty，
+   * 从文档里粘 20 行 SQL 就是一口气执行 20 条。这里只拦「粘贴」这一个动作，
+   * 正常键入、单行粘贴完全不受影响；确认后仍然交回 `term.paste()`，
+   * 这样 bracketed paste 等终端能力保持原样。
+   */
+  private guardPaste(entry: TermEntry): void {
+    entry.el.addEventListener(
+      "paste",
+      (event: ClipboardEvent) => {
+        const text = event.clipboardData?.getData("text") ?? "";
+        if (!text) return;
+        if (this.pasteQuiet.has(entry.id)) return;
+        const lines = countPasteLines(text);
+        if (lines <= 1) return;
+        event.preventDefault();
+        event.stopPropagation();
+        void this.confirmPaste(entry, text, lines);
+      },
+      true,
+    );
+  }
+
+  private async confirmPaste(entry: TermEntry, text: string, lines: number): Promise<void> {
+    const record = this.records.get(entry.id);
+    const result = await dialog({
+      title: "粘贴多行内容",
+      body: `将向「${escapeHtml(record?.title ?? "当前会话")}」粘贴 <b>${lines}</b> 行文本。<br />
+        多行内容会被一次性送到远端执行，请确认不是误操作。`,
+      actions: [{ label: "取消" }, { label: "粘贴", primary: true }, { label: "本次会话不再提示" }],
+    });
+    if (!result || result.action === "取消") return;
+    if (result.action === "本次会话不再提示") this.pasteQuiet.add(entry.id);
+    // 弹窗期间会话可能已经被关掉，别往废弃实例里写
+    if (this.terms.get(entry.id) !== entry) return;
+    entry.term.paste(text);
   }
 
   private setActive(id: string | null): void {

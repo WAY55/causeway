@@ -1,38 +1,78 @@
 /**
- * 界面状态：主题、窗格可见性/停靠位、各停靠区尺寸。
+ * 界面状态：主题、窗格停靠/折叠/顺序/浮动位置、各停靠区尺寸。
  *
  * 唯一的持久化入口是后端 `ui.json`（跟着数据目录走，换机可用同一份状态），
  * 前端只维护内存副本 + 300ms 去抖写盘，避免拖拽分隔条时刷爆磁盘。
+ *
+ * 窗格模型（v3）：
+ *   dock      停靠位。左/右 = 侧栏手风琴列；底 = 标签页面板；浮 = 应用内浮动窗格。
+ *   order     同一停靠区内的排序（隐藏的窗格也占位，重新显示时位置不跳）。
+ *   collapsed 侧栏里折叠成标题条；一个停靠区至少保留一个展开的窗格。
+ *   rect      浮动窗格的位置（相对 .body 左上角）。
  */
 
 import { api } from "./api";
 import { isThemeChoice, type ThemeChoice } from "./theme";
 
-export type PaneKey = "sessions" | "history" | "snippets";
-export type Dock = "left" | "right" | "bottom";
+export type PaneKey = "hosts" | "history" | "snippets";
+export type Dock = "left" | "right" | "bottom" | "float";
+/** 有实体停靠区的位置（浮动不算分区，拖拽检测用） */
+export type Area = "left" | "right" | "bottom";
 
-export const PANE_KEYS: PaneKey[] = ["sessions", "history", "snippets"];
+export const PANE_KEYS: PaneKey[] = ["hosts", "history", "snippets"];
+export const AREAS: Area[] = ["left", "right", "bottom"];
 
-export const DOCK_LIMITS: Record<Dock, { min: number; max: number; def: number }> = {
+export const DOCK_LIMITS: Record<Area, { min: number; max: number; def: number }> = {
   left: { min: 200, max: 460, def: 272 },
   right: { min: 220, max: 520, def: 292 },
   bottom: { min: 120, max: 620, def: 196 },
 };
 
+/** 浮动窗格的最小/默认尺寸 */
+export const FLOAT_MIN = { w: 260, h: 180 };
+export const FLOAT_DEFAULT = { w: 340, h: 280 };
+/** 侧栏展开窗格的最小高度（拖分隔条时的下限） */
+export const PANE_MIN_H = 72;
+
+/** 终端字号范围与默认值 */
+export const TERM_FONT_MIN = 9;
+export const TERM_FONT_MAX = 24;
+export const TERM_FONT_DEFAULT = 13;
+
+export interface FloatRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface PanePref {
   visible: boolean;
   dock: Dock;
+  /** 侧栏里是否折叠成标题条（bottom / float 忽略） */
+  collapsed: boolean;
+  /** 同一停靠区内的排序，越小越靠前 */
+  order: number;
+  /**
+   * 展开时的高度权重（px 量级）。同区多个窗格同时展开时按它分配高度，
+   * 拖动窗格之间的分隔条会更新它，下次展开沿用同一比例。
+   */
+  height?: number;
+  /** 浮动窗格的位置（相对 .body 左上角） */
+  rect?: FloatRect;
 }
 
 export interface UiPrefs {
   version: number;
   theme: ThemeChoice;
   panes: Record<PaneKey, PanePref>;
-  docks: Record<Dock, number>;
+  docks: Record<Area, number>;
   /** 是否把终端里输入的命令也记入历史 */
   captureTerminalHistory: boolean;
-  /** 会话窗格里上次停留的分段 */
-  sessionsSegment: "sessions" | "hosts";
+  /** 终端字号（px），9–24；缩放后全局生效 */
+  termFontSize: number;
+  /** 底部停靠区当前显示的标签 */
+  bottomTab: PaneKey | null;
   /** 上次套用的布局预设 id，自定义时为 custom */
   preset: string;
 }
@@ -41,14 +81,14 @@ export const LAYOUT_PRESETS: Array<{
   id: string;
   name: string;
   hint: string;
-  panes: Record<PaneKey, PanePref>;
+  panes: Record<PaneKey, Pick<PanePref, "visible" | "dock">>;
 }> = [
   {
     id: "classic",
     name: "经典三栏",
-    hint: "会话左 · 历史下 · 常用右",
+    hint: "主机左 · 历史下 · 常用右",
     panes: {
-      sessions: { visible: true, dock: "left" },
+      hosts: { visible: true, dock: "left" },
       history: { visible: true, dock: "bottom" },
       snippets: { visible: true, dock: "right" },
     },
@@ -56,9 +96,9 @@ export const LAYOUT_PRESETS: Array<{
   {
     id: "terminal",
     name: "终端优先",
-    hint: "会话左 · 历史下 · 收起常用",
+    hint: "主机左 · 历史下 · 收起常用",
     panes: {
-      sessions: { visible: true, dock: "left" },
+      hosts: { visible: true, dock: "left" },
       history: { visible: true, dock: "bottom" },
       snippets: { visible: false, dock: "right" },
     },
@@ -66,9 +106,9 @@ export const LAYOUT_PRESETS: Array<{
   {
     id: "sidecar",
     name: "双侧栏",
-    hint: "会话左 · 常用右 · 收起历史",
+    hint: "主机左 · 常用右 · 收起历史",
     panes: {
-      sessions: { visible: true, dock: "left" },
+      hosts: { visible: true, dock: "left" },
       history: { visible: false, dock: "bottom" },
       snippets: { visible: true, dock: "right" },
     },
@@ -78,7 +118,7 @@ export const LAYOUT_PRESETS: Array<{
     name: "专注",
     hint: "收起全部窗格",
     panes: {
-      sessions: { visible: false, dock: "left" },
+      hosts: { visible: false, dock: "left" },
       history: { visible: false, dock: "bottom" },
       snippets: { visible: false, dock: "right" },
     },
@@ -87,59 +127,111 @@ export const LAYOUT_PRESETS: Array<{
 
 export function defaultPrefs(): UiPrefs {
   return {
-    version: 1,
+    version: 3,
     // 默认跟随系统深浅色，首次启动不会突然亮/暗一下
     theme: "auto",
     panes: {
-      sessions: { visible: true, dock: "left" },
-      history: { visible: true, dock: "bottom" },
-      snippets: { visible: true, dock: "right" },
+      hosts: { visible: true, dock: "left", collapsed: false, order: 0 },
+      history: { visible: true, dock: "bottom", collapsed: false, order: 1 },
+      snippets: { visible: true, dock: "right", collapsed: false, order: 2 },
     },
     docks: { left: 272, right: 292, bottom: 196 },
     captureTerminalHistory: true,
-    sessionsSegment: "sessions",
+    termFontSize: TERM_FONT_DEFAULT,
+    bottomTab: "history",
     preset: "classic",
   };
 }
 
-function clampDock(dock: Dock, value: unknown): number {
+/** 字号钳制：非法值回落默认，越界夹到 9–24 */
+export function clampFontSize(value: unknown): number {
+  const num = typeof value === "number" && Number.isFinite(value) ? Math.round(value) : TERM_FONT_DEFAULT;
+  return Math.min(TERM_FONT_MAX, Math.max(TERM_FONT_MIN, num));
+}
+
+function clampDock(dock: Area, value: unknown): number {
   const limits = DOCK_LIMITS[dock];
   const num = typeof value === "number" && Number.isFinite(value) ? value : limits.def;
   return Math.min(limits.max, Math.max(limits.min, Math.round(num)));
 }
 
 function isDock(value: unknown): value is Dock {
+  return value === "left" || value === "right" || value === "bottom" || value === "float";
+}
+
+function isArea(value: unknown): value is Area {
   return value === "left" || value === "right" || value === "bottom";
+}
+
+function clampRect(value: unknown): FloatRect | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const source = value as Partial<FloatRect>;
+  const num = (input: unknown): number | null =>
+    typeof input === "number" && Number.isFinite(input) ? Math.round(input) : null;
+  const x = num(source.x);
+  const y = num(source.y);
+  const w = num(source.w);
+  const h = num(source.h);
+  if (x === null || y === null || w === null || h === null) return undefined;
+  return { x, y, w: Math.max(FLOAT_MIN.w, w), h: Math.max(FLOAT_MIN.h, h) };
 }
 
 /** 把磁盘上的任意 JSON 收敛成合法状态：字段缺失/非法都回落到默认值。 */
 export function normalizePrefs(raw: unknown): UiPrefs {
   const base = defaultPrefs();
   if (!raw || typeof raw !== "object") return base;
-  const source = raw as Partial<UiPrefs> & { panes?: Record<string, Partial<PanePref>>; docks?: Record<string, number> };
+  const source = raw as Partial<UiPrefs> & {
+    panes?: Record<string, Partial<PanePref>>;
+    docks?: Record<string, number>;
+  };
 
   if (isThemeChoice(source.theme)) base.theme = source.theme;
-  if (source.sessionsSegment === "sessions" || source.sessionsSegment === "hosts") {
-    base.sessionsSegment = source.sessionsSegment;
-  }
   if (typeof source.captureTerminalHistory === "boolean") {
     base.captureTerminalHistory = source.captureTerminalHistory;
   }
+  // 老配置没有这个字段：回落默认字号即可，不做版本迁移
+  base.termFontSize = clampFontSize(source.termFontSize);
   if (typeof source.preset === "string") base.preset = source.preset;
 
-  for (const key of PANE_KEYS) {
-    const pane = source.panes?.[key];
+  // v1 的左侧窗格叫 sessions（会话 + 主机两段）；v2 起改为 hosts。
+  // 把旧字段的显隐/停靠位继承过来，用户升级后布局不会跳回默认。
+  const panes = { ...(source.panes ?? {}) } as Record<string, Partial<PanePref> | undefined>;
+  if (!panes.hosts && panes.sessions) panes.hosts = panes.sessions;
+
+  for (const [index, key] of PANE_KEYS.entries()) {
+    const pane = panes[key];
+    const pref = base.panes[key];
+    pref.order = index; // 缺省按内置顺序
     if (!pane) continue;
-    if (typeof pane.visible === "boolean") base.panes[key].visible = pane.visible;
-    if (isDock(pane.dock)) base.panes[key].dock = pane.dock;
-  }
-  for (const dock of ["left", "right", "bottom"] as Dock[]) {
-    if (source.docks && source.docks[dock] !== undefined) {
-      base.docks[dock] = clampDock(dock, source.docks[dock]);
+    if (typeof pane.visible === "boolean") pref.visible = pane.visible;
+    if (isDock(pane.dock)) pref.dock = pane.dock;
+    if (typeof pane.collapsed === "boolean") pref.collapsed = pane.collapsed;
+    if (typeof pane.order === "number" && Number.isFinite(pane.order)) pref.order = Math.round(pane.order);
+    pref.rect = clampRect(pane.rect);
+    if (typeof pane.height === "number" && Number.isFinite(pane.height)) {
+      pref.height = Math.max(PANE_MIN_H, Math.round(pane.height));
     }
   }
+
+  for (const area of AREAS) {
+    if (source.docks && source.docks[area] !== undefined) {
+      base.docks[area] = clampDock(area, source.docks[area]);
+    }
+  }
+
+  // 底部标签：旧字段缺失/非法时回落到第一个可见的底部窗格
+  const rawTab = source.bottomTab as PaneKey | null | undefined;
+  const bottomVisible = PANE_KEYS.filter((key) => base.panes[key].dock === "bottom" && base.panes[key].visible);
+  if (rawTab && PANE_KEYS.includes(rawTab) && bottomVisible.includes(rawTab)) {
+    base.bottomTab = rawTab;
+  } else {
+    base.bottomTab = bottomVisible[0] ?? null;
+  }
+
   return base;
 }
+
+/* ------------------------------------------------------------------ 状态访问 */
 
 let prefs: UiPrefs = defaultPrefs();
 const listeners = new Set<(next: UiPrefs) => void>();
@@ -155,6 +247,40 @@ export function onPrefsChange(listener: (next: UiPrefs) => void): () => void {
 
 function emit(): void {
   for (const listener of listeners) listener(prefs);
+}
+
+/** 某个停靠区里的全部窗格（含隐藏），按 order 排序 */
+export function panesIn(dock: Dock): PaneKey[] {
+  return PANE_KEYS.filter((key) => prefs.panes[key].dock === dock).sort(
+    (a, b) => prefs.panes[a].order - prefs.panes[b].order,
+  );
+}
+
+/** 某个停靠区里可见的窗格，按 order 排序 */
+export function visiblePanesIn(dock: Dock): PaneKey[] {
+  return panesIn(dock).filter((key) => prefs.panes[key].visible);
+}
+
+/** 把一个停靠区的 order 收敛成连续的 0..n-1（在 draft 上原地操作） */
+function normalizeOrdersIn(dock: Dock, state: UiPrefs): void {
+  const list = PANE_KEYS.filter((key) => state.panes[key].dock === dock).sort(
+    (a, b) => state.panes[a].order - state.panes[b].order,
+  );
+  list.forEach((key, index) => {
+    state.panes[key] = { ...state.panes[key], order: index };
+  });
+}
+
+/**
+ * 侧栏高度规则：同区可以有多个展开窗格，它们按 `height` 权重分配高度；
+ * 这里只保证「至少有一个展开」，不做强制收起——收放由用户决定。
+ */
+function applyAccordion(dock: Dock, state: UiPrefs): void {
+  if (!isArea(dock)) return;
+  const visible = PANE_KEYS.filter((key) => state.panes[key].dock === dock && state.panes[key].visible);
+  if (!visible.length) return;
+  if (visible.some((key) => !state.panes[key].collapsed)) return;
+  state.panes[visible[0]] = { ...state.panes[visible[0]], collapsed: false };
 }
 
 const persist = (() => {
@@ -182,29 +308,160 @@ const persist = (() => {
   };
 })();
 
+function commit(): void {
+  emit();
+  persist.schedule();
+}
+
+/* ------------------------------------------------------------------ 修改操作 */
+
 export function updatePrefs(patch: Partial<UiPrefs>): void {
   prefs = { ...prefs, ...patch };
-  emit();
-  persist.schedule();
+  commit();
 }
 
-export function setPane(key: PaneKey, patch: Partial<PanePref>): void {
-  prefs = { ...prefs, panes: { ...prefs.panes, [key]: { ...prefs.panes[key], ...patch } }, preset: "custom" };
-  emit();
-  persist.schedule();
-}
-
-export function togglePane(key: PaneKey): boolean {
-  const next = !prefs.panes[key].visible;
-  setPane(key, { visible: next });
+/**
+ * 设置终端字号（步长 1，钳在 9–24）。
+ * 返回实际生效的字号，调用方据此决定是否还要重排终端。
+ */
+export function setTermFontSize(size: number): number {
+  const next = clampFontSize(size);
+  if (next === prefs.termFontSize) return next;
+  prefs = { ...prefs, termFontSize: next };
+  commit();
   return next;
 }
 
-export function setDock(key: PaneKey, dock: Dock): void {
-  setPane(key, { dock, visible: true });
+export function setPane(key: PaneKey, patch: Partial<PanePref>): void {
+  prefs = {
+    ...prefs,
+    preset: "custom",
+    panes: { ...prefs.panes, [key]: { ...prefs.panes[key], ...patch } },
+  };
+  commit();
 }
 
-export function setDockSize(dock: Dock, size: number, persistNow = false): void {
+/** 显隐切换：显示时展开该窗格，同区已展开的窗格不受影响（高度按权重重新分配） */
+export function togglePane(key: PaneKey): boolean {
+  const pane = prefs.panes[key];
+  const next = !pane.visible;
+  const draft: UiPrefs = {
+    ...prefs,
+    preset: "custom",
+    panes: { ...prefs.panes, [key]: { ...pane, visible: next } },
+  };
+
+  if (next) {
+    if (isArea(pane.dock)) draft.panes[key] = { ...draft.panes[key], collapsed: false };
+    if (pane.dock === "bottom") draft.bottomTab = key;
+  } else {
+    if (isArea(pane.dock)) {
+      const remaining = visiblePanesIn(pane.dock).filter((k) => k !== key);
+      if (remaining.length && remaining.every((k) => draft.panes[k].collapsed)) {
+        draft.panes[remaining[0]] = { ...draft.panes[remaining[0]], collapsed: false };
+      }
+    }
+    if (prefs.bottomTab === key) {
+      draft.bottomTab = visiblePanesIn("bottom").find((k) => k !== key) ?? null;
+    }
+  }
+
+  prefs = draft;
+  for (const area of AREAS) applyAccordion(area, prefs);
+  commit();
+  return next;
+}
+
+/** 侧栏标题条点击：折叠 / 展开（底部与浮动忽略） */
+export function toggleCollapsed(key: PaneKey): void {
+  const pane = prefs.panes[key];
+  if (!isArea(pane.dock)) return;
+  const visible = visiblePanesIn(pane.dock);
+  // 当前是折叠的，这一下就是展开
+  const expanding = pane.collapsed;
+
+  // 折叠时同一区里至少要留一个展开的窗格（否则整栏只剩标题条）
+  if (!expanding && visible.every((k) => k === key || prefs.panes[k].collapsed)) return;
+
+  // 展开时其余窗格保持不动：高度由 layout 按各自的 height 权重重新分配
+  setPane(key, { collapsed: !expanding });
+}
+
+/**
+ * 记录侧栏窗格的展开高度（权重，px 量级）。
+ * 拖动窗格之间的分隔条结束时调用，下次展开沿用同一比例。
+ */
+export function setPaneHeight(key: PaneKey, height: number, persistNow = false): void {
+  const pane = prefs.panes[key];
+  if (!isArea(pane.dock)) return;
+  const value = Math.max(PANE_MIN_H, Math.round(height));
+  prefs = { ...prefs, panes: { ...prefs.panes, [key]: { ...pane, height: value } } };
+  emit();
+  if (persistNow) persist.flush();
+  else persist.schedule();
+}
+
+/**
+ * 把窗格移动到另一个停靠位 / 调整同区内的顺序。
+ *
+ * insertAt 是目标停靠区「可见窗格」里的插入位置（拖拽落点算出来的），
+ * null 表示追加到末尾；同区的隐藏窗格保持相对顺序排在后面。
+ */
+export function movePane(key: PaneKey, dock: Dock, insertAt: number | null, rect?: FloatRect): void {
+  const pane = prefs.panes[key];
+  const draft: UiPrefs = { ...prefs, preset: "custom" };
+  draft.panes = { ...draft.panes, [key]: { ...pane, dock, visible: true } };
+
+  const others = panesIn(dock).filter((k) => k !== key);
+  const visibleOthers = others.filter((k) => prefs.panes[k].visible);
+  const index = insertAt === null ? visibleOthers.length : Math.max(0, Math.min(insertAt, visibleOthers.length));
+  const sequence = [
+    ...visibleOthers.slice(0, index),
+    key,
+    ...visibleOthers.slice(index),
+    ...others.filter((k) => !prefs.panes[k].visible),
+  ];
+  sequence.forEach((k, i) => {
+    draft.panes[k] = { ...draft.panes[k], order: i };
+  });
+
+  if (dock === "float") {
+    draft.panes[key] = { ...draft.panes[key], collapsed: false, rect: rect ?? draft.panes[key].rect };
+  } else if (isArea(dock)) {
+    // 侧栏：移入的窗格展开，同区其它窗格保持原状（高度按权重重新分配）
+    draft.panes[key] = { ...draft.panes[key], collapsed: false };
+    if (dock === "bottom") draft.bottomTab = key;
+  }
+
+  prefs = draft;
+  normalizeOrdersIn(dock, prefs);
+  commit();
+}
+
+/** 底部面板的标签切换 */
+export function setBottomTab(key: PaneKey): void {
+  const pane = prefs.panes[key];
+  if (pane.dock !== "bottom" || !pane.visible || prefs.bottomTab === key) return;
+  updatePrefs({ bottomTab: key });
+}
+
+/** 浮动窗格拖动/缩放后的位置回写（抬手才落盘） */
+export function setFloatRect(key: PaneKey, rect: FloatRect, persistNow = false): void {
+  const pane = prefs.panes[key];
+  if (pane.dock !== "float") return;
+  prefs = { ...prefs, panes: { ...prefs.panes, [key]: { ...pane, rect } } };
+  emit();
+  if (persistNow) persist.flush();
+  else persist.schedule();
+}
+
+/** 窗格头「切换停靠位」菜单的落位 */
+export function setDock(key: PaneKey, dock: Dock, rect?: FloatRect): void {
+  if (prefs.panes[key].dock === dock) return;
+  movePane(key, dock, null, rect);
+}
+
+export function setDockSize(dock: Area, size: number, persistNow = false): void {
   prefs = { ...prefs, docks: { ...prefs.docks, [dock]: clampDock(dock, size) } };
   emit();
   if (persistNow) persist.flush();
@@ -214,31 +471,32 @@ export function setDockSize(dock: Dock, size: number, persistNow = false): void 
 export function applyPreset(id: string): void {
   const preset = LAYOUT_PRESETS.find((p) => p.id === id);
   if (!preset) return;
-  prefs = {
-    ...prefs,
-    preset: preset.id,
-    panes: {
-      sessions: { ...preset.panes.sessions },
-      history: { ...preset.panes.history },
-      snippets: { ...preset.panes.snippets },
-    },
-  };
-  emit();
-  persist.schedule();
+  const draft: UiPrefs = { ...prefs, preset: preset.id };
+  draft.panes = { ...draft.panes };
+  for (const key of PANE_KEYS) {
+    // 预设是「回到标准排布」，同时清掉自定义的窗格高度比例
+    draft.panes[key] = { ...draft.panes[key], ...preset.panes[key], collapsed: false, height: undefined };
+  }
+  for (const area of AREAS) normalizeOrdersIn(area, draft);
+
+  const bottomVisible = visiblePanesIn("bottom");
+  draft.bottomTab = bottomVisible[0] ?? null;
+  prefs = draft;
+  commit();
 }
 
 export function toggleAllPanes(hide: boolean): void {
-  prefs = {
-    ...prefs,
-    preset: "custom",
-    panes: {
-      sessions: { ...prefs.panes.sessions, visible: !hide },
-      history: { ...prefs.panes.history, visible: !hide },
-      snippets: { ...prefs.panes.snippets, visible: !hide },
-    },
-  };
-  emit();
-  persist.schedule();
+  const draft: UiPrefs = { ...prefs, preset: "custom" };
+  draft.panes = { ...draft.panes };
+  for (const key of PANE_KEYS) {
+    draft.panes[key] = { ...draft.panes[key], visible: !hide };
+  }
+  if (!hide) {
+    for (const area of AREAS) applyAccordion(area, draft);
+    draft.bottomTab = visiblePanesIn("bottom")[0] ?? null;
+  }
+  prefs = draft;
+  commit();
 }
 
 export async function loadPrefs(): Promise<UiPrefs> {
@@ -247,6 +505,7 @@ export async function loadPrefs(): Promise<UiPrefs> {
   } catch {
     prefs = defaultPrefs();
   }
+  for (const area of AREAS) applyAccordion(area, prefs);
   emit();
   return prefs;
 }

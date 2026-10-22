@@ -65,6 +65,7 @@ const ICONS: Record<string, string> = {
   snippets: '<path d="M5 3.4h10v13.2l-5-3.2-5 3.2z"/>',
   host: '<rect x="3.5" y="4" width="13" height="6" rx="1.4"/><rect x="3.5" y="12" width="13" height="4.4" rx="1.4"/><path d="M6.4 7h.01M6.4 14.2h.01"/>',
   plus: '<path d="M10 4.6v10.8M4.6 10h10.8"/>',
+  minus: '<path d="M4.6 10h10.8"/>',
   close: '<path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/>',
   pencil: '<path d="M12.4 4.2l3.4 3.4-8 8H4.4v-3.4z"/>',
   trash: '<path d="M4.6 6.2h10.8M8 6.2V4.6h4v1.6M6.2 6.2l.7 9h6.2l.7-9"/>',
@@ -77,9 +78,11 @@ const ICONS: Record<string, string> = {
   search: '<circle cx="9" cy="9" r="4.6"/><path d="M12.6 12.6L16 16"/>',
   right: '<path d="M7.6 5.4L12.2 10l-4.6 4.6"/>',
   down: '<path d="M5.4 7.6L10 12.2l4.6-4.6"/>',
+  up: '<path d="M5.4 12.4L10 7.8l4.6 4.6"/>',
   dockLeft: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M8.4 4.4v11.2"/>',
   dockRight: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M11.6 4.4v11.2"/>',
   dockBottom: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M3.2 11.6h13.6"/>',
+  float: '<rect x="3.2" y="5.6" width="13.6" height="10" rx="1.6"/><path d="M6.4 3.2h9.2a1.2 1.2 0 0 1 1.2 1.2v1.2"/><path d="M8.6 11h4.8M11 8.6v4.8"/>',
   layout: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M3.2 8.2h13.6M8.4 8.2v7.4"/>',
   layers: '<path d="M10 3.6l6.4 3.2-6.4 3.2L3.6 6.8z"/><path d="M3.6 10.4L10 13.6l6.4-3.2"/>',
   refresh: '<path d="M15.4 10a5.4 5.4 0 1 1-1.7-3.9"/><path d="M15.6 4.2v2.8h-2.8"/>',
@@ -115,7 +118,11 @@ export function isPopoverOpen(anchor?: HTMLElement): boolean {
  * 再不行就夹在视口内并限制高度，避免菜单被窗口边缘裁掉。
  * 关闭：点击弹层外部、按 Esc、窗口尺寸变化。
  */
-export function popover(anchor: HTMLElement, content: HTMLElement, options: { align?: "left" | "right"; width?: number } = {}): void {
+export function popover(
+  anchor: HTMLElement,
+  content: HTMLElement,
+  options: { align?: "left" | "right"; width?: number; onClose?: () => void } = {},
+): void {
   closePopover();
   const layer = document.createElement("div");
   layer.className = "popover-layer";
@@ -153,6 +160,7 @@ export function popover(anchor: HTMLElement, content: HTMLElement, options: { al
     document.removeEventListener("keydown", onKey, true);
     window.removeEventListener("resize", close);
     if (activePopover?.node === content) activePopover = null;
+    options.onClose?.();
   };
   const onDown = (event: PointerEvent) => {
     const target = event.target as Node;

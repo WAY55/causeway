@@ -116,24 +116,35 @@ pub struct ShellHandle {
     pub tx: mpsc::Sender<ShellCmd>,
 }
 
-pub fn start_shell(
+/// 启动交互式终端线程。
+///
+/// `on_state` 用于把「已连上 / 已断开」回传给会话注册表；svc 层不直接依赖
+/// `AppState`，保持 SSH 能力与界面状态解耦。
+pub fn start_shell<F>(
     app: AppHandle,
     session_id: String,
     target: Target,
     cols: u32,
     rows: u32,
-) -> ShellHandle {
+    on_state: F,
+) -> ShellHandle
+where
+    F: Fn(&str, &str) + Send + 'static,
+{
     let (tx, rx) = mpsc::channel::<ShellCmd>();
     let id = session_id.clone();
     thread::spawn(move || {
-        if let Err(e) = run_shell(&app, &session_id, &target, cols, rows, rx) {
+        let notify = |status: &str, message: &str| on_state(status, message);
+        if let Err(e) = run_shell(&app, &session_id, &target, cols, rows, rx, &notify) {
             log_error!("终端 {session_id} 结束: {e}");
+            notify("closed", &e.to_string());
             let _ = app.emit(
                 "ssh:closed",
                 json!({ "sessionId": session_id, "reason": e.to_string() }),
             );
             return;
         }
+        notify("closed", "");
         let _ = app.emit(
             "ssh:closed",
             json!({ "sessionId": session_id, "reason": "" }),
@@ -150,12 +161,14 @@ fn run_shell(
     cols: u32,
     rows: u32,
     rx: mpsc::Receiver<ShellCmd>,
+    notify: &dyn Fn(&str, &str),
 ) -> AppResult<()> {
     let session = open_session(target)?;
     let mut channel = session.channel_session()?;
     channel.request_pty("xterm-256color", None, Some((cols, rows, 0, 0)))?;
     channel.shell()?;
     session.set_blocking(false);
+    notify("open", "");
 
     let mut buf = [0u8; 8192];
     loop {

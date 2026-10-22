@@ -5,6 +5,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Causeway</title>
     <link rel="stylesheet" href="/src/styles.css" />
+    <script>
+      // 首帧先定主题，避免等偏好加载完之前闪一下白底。
+      // 顺序：上次实际用的主题 → 系统深浅色；applyTheme() 之后会按真实偏好覆盖。
+      (function () {
+        var known = { midnight: "dark", dusk: "dark", daylight: "light", mist: "light" };
+        var theme = null;
+        try {
+          theme = localStorage.getItem("causeway.theme");
+        } catch (e) {}
+        if (!theme || !known[theme]) {
+          var light =
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+          theme = light ? "daylight" : "midnight";
+        }
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = known[theme];
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

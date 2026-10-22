@@ -1,8 +1,10 @@
 use std::fs;
 use std::path::Path;
 
+use serde_json::Value;
+
 use crate::error::{AppError, AppResult};
-use crate::model::{Host, RuntimeInfo, Settings};
+use crate::model::{HistoryEntry, Host, RuntimeInfo, Settings, Snippet};
 use crate::paths;
 use crate::{log_error, log_info};
 
@@ -85,6 +87,53 @@ pub fn save_settings(settings: &Settings) -> AppResult<()> {
 pub fn write_runtime(info: &RuntimeInfo) -> AppResult<()> {
     let json = serde_json::to_string_pretty(info)?;
     write_atomic(&paths::runtime_path(), &json)
+}
+
+// ------------------------------------------------------------ 历史命令 / 常用命令
+
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: std::path::PathBuf, what: &str) -> T {
+    if !path.exists() {
+        return T::default();
+    }
+    match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|e| {
+            log_error!("{what} 解析失败（{e}），使用空列表");
+            T::default()
+        }),
+        Err(e) => {
+            log_error!("读取 {what} 失败: {e}");
+            T::default()
+        }
+    }
+}
+
+fn save_json<T: serde::Serialize>(path: std::path::PathBuf, value: &T) -> AppResult<()> {
+    let json = serde_json::to_string_pretty(value)?;
+    write_atomic(&path, &json)
+}
+
+pub fn load_history() -> Vec<HistoryEntry> {
+    load_json(paths::history_path(), "history.json")
+}
+
+pub fn save_history(history: &[HistoryEntry]) -> AppResult<()> {
+    save_json(paths::history_path(), &history)
+}
+
+pub fn load_snippets() -> Vec<Snippet> {
+    load_json(paths::snippets_path(), "snippets.json")
+}
+
+pub fn save_snippets(snippets: &[Snippet]) -> AppResult<()> {
+    save_json(paths::snippets_path(), &snippets)
+}
+
+pub fn load_ui() -> Value {
+    load_json(paths::ui_path(), "ui.json")
+}
+
+pub fn save_ui(ui: &Value) -> AppResult<()> {
+    save_json(paths::ui_path(), ui)
 }
 
 pub fn find_host(hosts: &[Host], id: &str) -> AppResult<Host> {

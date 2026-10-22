@@ -1,0 +1,380 @@
+/**
+ * 多会话终端池。
+ *
+ * 核心取舍：每个 SSH 会话配一个独立的 xterm 实例，**常驻内存不销毁**。
+ * 切标签只是切换 CSS 显隐 + 重新 fit，所以后台会话仍在持续接收输出，
+ * 切回来能看到中间发生的一切（滚动缓冲最多 1 万行）。
+ * 后端每个会话是独立线程 + 独立 SSH 连接，因此多个会话是真正并行的：
+ * 一个会话卡住（例如跑长任务）不会影响其它会话的输入输出。
+ */
+
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+
+import {
+  api,
+  bytesToBase64,
+  onSessionStatus,
+  onSshClosed,
+  onSshData,
+  type Host,
+  type SessionInfo,
+  type SessionStatus,
+} from "./api";
+import { getPrefs } from "./prefs";
+import { pushHistory } from "./stores/history";
+import { resolveTheme, terminalTheme } from "./theme";
+import { errorText, toast } from "./ui";
+
+const FONT_FAMILY = 'ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace';
+const FONT_SIZE = 13;
+
+interface TermEntry {
+  id: string;
+  el: HTMLDivElement;
+  term: Terminal;
+  fit: FitAddon;
+  tracker: LineTracker;
+  /** 断开提示只写一次 */
+  notified: boolean;
+}
+
+type Listener = () => void;
+
+function newId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * 追踪终端里的输入行，用于把「在终端里手敲的命令」也记进历史。
+ * 只处理最常见的编辑键；遇到方向键等光标移动会把行标记为不可靠，
+ * 但仍然记录（宁可偶尔记错，也不要漏掉命令）。
+ */
+class LineTracker {
+  private buffer = "";
+
+  feed(data: string): string | null {
+    let committed: string | null = null;
+    for (const ch of Array.from(data)) {
+      const code = ch.codePointAt(0) ?? 0;
+      if (ch === "\r") {
+        const line = this.buffer.trim();
+        committed = line.length ? line : null;
+        this.buffer = "";
+      } else if (ch === "\n" || ch === "\x1b") {
+        // 换行与转义序列（方向键等）不进入缓冲：
+        // 光标移动会让缓冲与屏幕上真正的一行不完全一致，宁可少记也不记脏数据
+      } else if (code === 127 || code === 8) {
+        this.buffer = this.buffer.slice(0, -1);
+      } else if (code === 3 || code === 21) {
+        this.buffer = "";
+      } else if (code >= 32) {
+        if (this.buffer.length < 4096) this.buffer += ch;
+      }
+    }
+    return committed;
+  }
+}
+
+export class Sessions {
+  private records = new Map<string, SessionInfo>();
+  private order: string[] = [];
+  private terms = new Map<string, TermEntry>();
+  private activeId: string | null = null;
+  private pool: HTMLElement | null = null;
+  private listeners = new Set<Listener>();
+  private disposers: Array<() => void> = [];
+  private observer: ResizeObserver | null = null;
+
+  async init(): Promise<void> {
+    this.disposers.push(
+      await onSshData((sessionId, bytes) => {
+        this.terms.get(sessionId)?.term.write(bytes);
+      }),
+    );
+    this.disposers.push(
+      await onSshClosed((sessionId, reason) => {
+        this.markClosed(sessionId, reason);
+      }),
+    );
+    this.disposers.push(
+      await onSessionStatus((patch) => {
+        const current = this.records.get(patch.sessionId);
+        if (!current) return;
+        if (patch.session) {
+          this.records.set(patch.sessionId, { ...current, ...patch.session, title: current.title });
+        } else {
+          current.status = patch.status;
+          current.message = patch.message;
+        }
+        if (patch.status === "closed") {
+          this.markClosed(patch.sessionId, patch.message);
+        } else {
+          this.emit();
+        }
+      }),
+    );
+
+    // webview 重载后旧终端已不可恢复，清掉后端残留会话，避免列表里出现幽灵连接
+    try {
+      const leftovers = await api.sessionList();
+      await Promise.all(leftovers.map((info) => api.shellClose(info.id).catch(() => undefined)));
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  attachPool(pool: HTMLElement): void {
+    this.pool = pool;
+    for (const entry of this.terms.values()) pool.appendChild(entry.el);
+    if (!this.observer) {
+      this.observer = new ResizeObserver(() => this.fitActive());
+      this.observer.observe(pool);
+    }
+  }
+
+  onChange(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(): void {
+    for (const listener of this.listeners) listener();
+  }
+
+  list(): SessionInfo[] {
+    return this.order.map((id) => this.records.get(id)).filter((s): s is SessionInfo => Boolean(s));
+  }
+
+  get(id: string): SessionInfo | undefined {
+    return this.records.get(id);
+  }
+
+  active(): SessionInfo | null {
+    return this.activeId ? this.records.get(this.activeId) ?? null : null;
+  }
+
+  activeSessionId(): string | null {
+    return this.activeId;
+  }
+
+  isActive(id: string): boolean {
+    return this.activeId === id;
+  }
+
+  /** 供历史/常用命令窗格使用：往活动会话里写内容。 */
+  send(text: string, enter = false): boolean {
+    const id = this.activeId;
+    if (!id) {
+      toast("先打开一个会话，再发送命令");
+      return false;
+    }
+    const record = this.records.get(id);
+    if (!record || record.status === "closed") {
+      toast("当前会话已断开", true);
+      return false;
+    }
+    const payload = enter ? `${text}\r` : text;
+    void api
+      .shellWrite(id, bytesToBase64(new TextEncoder().encode(payload)))
+      .catch((error) => toast(errorText(error), true));
+    if (enter) this.terms.get(id)?.term.focus();
+    return true;
+  }
+
+  async open(host: Host): Promise<string> {
+    const id = this.create(host);
+    await this.connect(id, host);
+    return id;
+  }
+
+  /** 先登记会话并建好终端（同步，标签能立刻出现），再连远端。 */
+  create(host: Host): string {
+    const id = newId();
+    const record: SessionInfo = {
+      id,
+      hostId: host.id,
+      hostName: host.name,
+      address: `${host.username}@${host.host}:${host.port}`,
+      title: host.name,
+      kind: "shell",
+      status: "connecting",
+      since: new Date().toISOString(),
+      message: "",
+    };
+    this.records.set(id, record);
+    this.order.push(id);
+    this.createTerm(id, host);
+    this.setActive(id);
+    this.emit();
+    return id;
+  }
+
+  async connect(id: string, host: Host): Promise<void> {
+    const record = this.records.get(id);
+    const entry = this.terms.get(id);
+    if (!record || !entry) return;
+    try {
+      const info = await api.shellOpen(host.id, entry.term.cols, entry.term.rows, id, record.title);
+      const merged = { ...record, ...info, title: record.title };
+      this.records.set(id, merged);
+      this.emit();
+    } catch (error) {
+      this.markClosed(id, errorText(error));
+    }
+  }
+
+  async close(id: string): Promise<void> {
+    const index = this.order.indexOf(id);
+    try {
+      await api.shellClose(id);
+    } catch {
+      /* 后端可能已断开 */
+    }
+    const entry = this.terms.get(id);
+    entry?.term.dispose();
+    entry?.el.remove();
+    this.terms.delete(id);
+    this.records.delete(id);
+    this.order = this.order.filter((item) => item !== id);
+    if (this.activeId === id) {
+      this.activeId = this.order[Math.min(index, this.order.length - 1)] ?? null;
+      this.syncActiveDom();
+    }
+    this.emit();
+  }
+
+  async closeAll(): Promise<void> {
+    for (const id of [...this.order]) await this.close(id);
+  }
+
+  activate(id: string): void {
+    if (!this.records.has(id)) return;
+    this.setActive(id);
+    this.emit();
+  }
+
+  async rename(id: string, title: string): Promise<void> {
+    const trimmed = title.trim();
+    if (!trimmed) return;
+    try {
+      const info = await api.sessionRename(id, trimmed);
+      const current = this.records.get(id);
+      if (current) this.records.set(id, { ...current, ...info });
+      this.emit();
+    } catch (error) {
+      toast(errorText(error), true);
+    }
+  }
+
+  applyTheme(): void {
+    const palette = terminalTheme(resolveTheme(getPrefs().theme));
+    for (const entry of this.terms.values()) entry.term.options.theme = palette;
+  }
+
+  fitActive(): void {
+    if (this.activeId) this.fit(this.activeId);
+  }
+
+  private fit(id: string): void {
+    const entry = this.terms.get(id);
+    if (!entry || !entry.el.offsetParent) return;
+    try {
+      entry.fit.fit();
+    } catch {
+      /* 容器尚未完成布局 */
+    }
+  }
+
+  private createTerm(id: string, host: Host): TermEntry {
+    const el = document.createElement("div");
+    el.className = "term-item";
+    el.dataset.session = id;
+
+    const term = new Terminal({
+      fontFamily: FONT_FAMILY,
+      fontSize: FONT_SIZE,
+      lineHeight: 1.24,
+      cursorBlink: true,
+      scrollback: 10000,
+      theme: terminalTheme(resolveTheme(getPrefs().theme)),
+      allowProposedApi: false,
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(el);
+    this.pool?.appendChild(el);
+
+    const entry: TermEntry = { id, el, term, fit, tracker: new LineTracker(), notified: false };
+    this.terms.set(id, entry);
+
+    term.writeln(`\x1b[2m正在连接 ${host.username}@${host.host}:${host.port} …\x1b[0m`);
+
+    term.onData((data) => {
+      void api
+        .shellWrite(id, bytesToBase64(new TextEncoder().encode(data)))
+        .catch(() => undefined);
+      const line = entry.tracker.feed(data);
+      if (!line || !getPrefs().captureTerminalHistory) return;
+      const record = this.records.get(id);
+      if (!record || record.status === "closed") return;
+      void pushHistory({
+        command: line,
+        hostId: record.hostId,
+        hostName: record.hostName,
+        source: "terminal",
+      });
+    });
+
+    term.onResize(({ cols, rows }) => {
+      void api.shellResize(id, cols, rows).catch(() => undefined);
+    });
+
+    return entry;
+  }
+
+  private setActive(id: string | null): void {
+    this.activeId = id;
+    this.syncActiveDom();
+    if (!id) return;
+    window.requestAnimationFrame(() => {
+      this.fit(id);
+      this.terms.get(id)?.term.focus();
+    });
+  }
+
+  private syncActiveDom(): void {
+    for (const [key, entry] of this.terms) {
+      entry.el.classList.toggle("active", key === this.activeId);
+    }
+  }
+
+  private markClosed(id: string, reason: string): void {
+    const record = this.records.get(id);
+    const entry = this.terms.get(id);
+    if (record) {
+      record.status = "closed" as SessionStatus;
+      if (reason) record.message = reason;
+    }
+    if (entry && !entry.notified) {
+      entry.notified = true;
+      const suffix = reason ? `：${reason}` : "";
+      entry.term.write(`\r\n\x1b[2m[连接已断开${suffix}]\x1b[0m\r\n`);
+    }
+    this.emit();
+  }
+
+  dispose(): void {
+    this.disposers.forEach((fn) => fn());
+    this.disposers = [];
+    this.observer?.disconnect();
+    for (const entry of this.terms.values()) entry.term.dispose();
+    this.terms.clear();
+  }
+}

@@ -29,13 +29,24 @@ app/
   index.html              入口
   src/                    前端（TypeScript，原生 DOM + xterm.js）
     api.ts                Tauri 命令与事件封装
-    main.ts               应用外壳、侧栏、标签页
-    views/                终端 / 命令 / SFTP / 隧道 / 设置 / 主机编辑
+    main.ts               外壳：顶栏、状态栏、快捷键、主题与 MCP 弹窗
+    prefs.ts              界面状态（主题 / 窗格显隐停靠 / 尺寸），持久化到 ui.json
+    layout.ts             窗格布局引擎：停靠、拖拽分隔条、布局预设
+    theme.ts              四套配色主题与终端 ANSI 调色板
+    sessions.ts           多会话与终端池（每会话一个常驻 xterm 实例）
+    workspace.ts          标签栏与内容区（终端会话 + 工具页）
+    panes/                会话列表 / 历史命令 / 常用命令三类窗格
+    stores/               历史命令与常用命令的前端数据层
+    views/                命令 / SFTP / 隧道 / 设置 / 主机编辑
+    dev-mock.ts           浏览器里 `npm run dev` 预览用的假后端（不参与打包）
+  docs/
+    ui-workspace.md       界面排版、主题与多会话设计说明
   src-tauri/
     src/
       lib.rs              启动、状态注入、命令注册
-      commands.rs         前端可调用的 29 个命令
+      commands.rs         前端可调用的 40 个命令
       paths.rs model.rs store.rs secret.rs log.rs error.rs state.rs
+      session.rs          会话状态机（connecting / open / closed）与广播
       ssh/conn.rs         连接、known_hosts、认证
       ssh/svc.rs          终端、命令、SFTP、隧道
       mcp/{server,tools,protocol,confirm}.rs
@@ -47,16 +58,36 @@ app/
   tools/fake_ssh_server.py 测试用假 SSH 服务器（paramiko）
 ```
 
+## 界面排版与主题
+
+工作区是「图标栏 + 左停靠区 + 舞台 + 右停靠区」，舞台内部再挂一个底部停靠区。
+会话列表、历史命令、常用命令三类窗格都可以隐藏/显示、在 左/右/底 之间换停靠位、
+拖拽分隔条改尺寸，组合与尺寸写入 `ui.json`，下次启动原样恢复。
+
+四套配色主题（午夜 / 暮色 / 日光 / 薄雾）加「跟随系统」，切换时界面令牌与已打开的
+终端配色一起更新。多会话方面，会话 id 与主机 id 解耦，同一主机可并存多个连接，
+每个会话独立线程 + 独立 SSH 连接并行收输出，标签栏与会话窗格共用同一份状态机。
+
+细节见 [`docs/ui-workspace.md`](docs/ui-workspace.md)。
+
+## 开发期浏览器预览
+
+`npm run dev` 后直接打开 <http://localhost:1420> 即可调界面：
+不在 Tauri 里运行时会加载 `src/dev-mock.ts`（假主机、假终端回显、内存态存储），
+窗格布局、主题切换、多会话状态机全部可交互。打包进 Tauri 时该模块不会加载。
+
 ## 线程模型
 
 libssh2 会话不可跨线程共享，因此每个能力（终端 / 命令 / SFTP / 隧道）各持独立 SSH 会话：
 
-- 终端：一个线程循环「非阻塞读 → 派发 Tauri 事件 → 消费输入命令」
+- 终端：**每个会话**一个线程，循环「非阻塞读 → 派发 Tauri 事件 → 消费输入命令」；
+  同一主机多开就是多套线程 + 多套连接，互不影响
 - 命令：每次调用在阻塞线程池中建连、执行、断开
 - SFTP：常驻线程 + mpsc 请求队列，同一主机的多次操作复用一条连接
 - 隧道：监听线程 + 每条入站连接独立会话，故障隔离
 
-前端通过 `ssh:data` / `ssh:closed` 事件接收终端流，数据以 base64 传输，避免 UTF-8 跨分片截断。
+前端通过 `ssh:data` / `ssh:closed` 接收终端流（数据以 base64 传输，避免 UTF-8 跨分片截断），
+通过 `session:status` 接收会话状态机变化（`connecting` / `open` / `closed` + 断开原因）。
 
 ## 构建
 
@@ -106,13 +137,40 @@ npx tauri bundle --bundles nsis --target x86_64-pc-windows-gnu
 
 产物：
 
-- Windows `src-tauri/target/x86_64-pc-windows-gnu/release/causeway.exe`（5.6 MB，单文件）
+- Windows `src-tauri/target/x86_64-pc-windows-gnu/release/causeway.exe`（5.6 MB）
+- Windows 同目录 `WebView2Loader.dll`（157 KB，**必须与 exe 一起分发**）
 - Windows `.../release/bundle/nsis/Causeway_1.0.1_x64-setup.exe`（1.7 MB，当前用户安装，免 UAC）
 - macOS `bundle/dmg/Causeway_1.0.1_x64.dmg`
 - Linux `bundle/appimage/*.AppImage`、`bundle/deb/*.deb`
 
 判断一个 exe 是否可分发：内嵌资源后体积比 dev 构建大约 70 KB；启动后不应出现任何到
 `localhost:1420` 的连接。
+
+#### 分发注意：exe 不能单独拷走
+
+MinGW（`x86_64-pc-windows-gnu`）构建下 WebView2 加载器是**动态链接**的，`causeway.exe`
+必须和同目录的 `WebView2Loader.dll` 放在一起。只拷 exe 到别处双击，Windows 会弹
+「由于找不到 WebView2Loader.dll，无法继续执行代码」的系统错误框，进程停在硬错误等待上
+（`CPU=0`、只加载 26 个模块），既不建窗口也不写日志——很容易被误判成「启动即崩溃」。
+
+`dist/` 目录因此固定为三件套：
+
+```
+dist/causeway.exe                    便携版主程序
+dist/WebView2Loader.dll              必须同目录
+dist/Causeway_1.0.1_x64-setup.exe    安装包（内部已包含上述两者）
+```
+
+安装包会自动把 DLL 一起装进安装目录（`nsis/x64/installer.nsi` 里的
+`File /a "/oname=WebView2Loader.dll"`），所以走安装包的用户不受影响。
+
+静默安装时 `/S` 会跳过目录选择页，此时 NSIS 的相对 `InstallDir` 会解析到当前盘根
+（例如 `D:\Causeway`）；需要指定位置就显式传 `/D`，交互式安装则正常落到
+`%LOCALAPPDATA%\Causeway`：
+
+```powershell
+Start-Process .\Causeway_1.0.1_x64-setup.exe -ArgumentList "/S","/D=$env:LOCALAPPDATA\Causeway" -Wait
+```
 
 ### release profile 的取舍
 
@@ -149,6 +207,9 @@ npx tauri icon ../assets/appicon.png
 | `hosts.json` | 主机清单，**不包含口令** |
 | `known_hosts` | `host:port sha256:<hex>`，首次连接写入（TOFU），不一致即拒绝 |
 | `config.json` | 写策略、超时、MCP 开关/端口/令牌 |
+| `ui.json` | 界面状态：主题、窗格显隐与停靠位、各区尺寸、是否记录终端输入 |
+| `history.json` | 历史命令，最新 500 条（终端 / 执行页 / 常用命令三个来源） |
+| `snippets.json` | 常用命令片段与使用计数 |
 | `runtime.json` | 运行期注册信息 |
 | `logs/causeway.log` | 运行日志 |
 
@@ -181,16 +242,26 @@ npx tauri icon ../assets/appicon.png
 
 ## 状态说明
 
-Windows 端已完整验证（2026-10-21）：
+Windows 端已完整验证（2026-10-21 首次，2026-10-22 界面改版后增量复验）：
 
 | 环节 | 结果 |
 | --- | --- |
 | `npx tsc --noEmit` | 通过，无错误 |
-| `vite build` | 通过（gzip 82 KB） |
-| `cargo check` | 通过，仅 5 个 dead_code 警告 |
-| `npx tauri build --target x86_64-pc-windows-gnu` | 通过，全量 7 分 30 秒 / 改特性后增量 1 分 15 秒 |
+| `vite build` | 通过（gzip 97 KB） |
+| `cargo check` | 通过，仅 4 个历史遗留 dead_code 警告 |
+| `npx tauri build --target x86_64-pc-windows-gnu --no-bundle` | 通过，前端 1.7s + Rust release 58s |
+| 界面 | 4 套主题、窗格显隐/换停靠位/拖拽尺寸、布局预设、刷新后恢复，已用无头浏览器逐项截图核对 |
 | 运行 | 进程存活、WebView2 加载、无 `localhost:1420` 连接、`%APPDATA%\Causeway` 正常生成 |
-| 打包 | NSIS 安装程序 1.7 MB（1.0.1） |
+| 打包 | NSIS 安装程序 1.7 MB（1.0.1），内部含 `WebView2Loader.dll` |
+| 安装版实机 | 静默安装 → 启动 → 窗口标题 `Causeway`（1296×859）→ 三栏布局、会话/历史/常用命令窗格、状态栏渲染正确，截图见 `docs/screenshots/packaged-installed.png` |
+| 便携版实机 | `dist/` 三件套拷贝后直接运行，界面与安装版一致（`docs/screenshots/packaged-portable.png`） |
+
+界面的交互验证借助 `npm run dev` + 浏览器预览完成（假后端），
+真实 SSH 的多会话并行仍需在真机上手工确认一次。
+
+> 抓图提示：WebView2 的画面既不能被 `PrintWindow` 抓到，也不进 `Graphics.CopyFromScreen`
+> 的常规回读；在受限执行环境（如工具沙箱）里截出来是全黑/全白的空窗，容易被误判为
+> 「界面没渲染」。核验渲染要在普通桌面会话中整屏截图。
 
 macOS / Linux 尚未在真机构建，已知待验证点：
 
@@ -208,3 +279,4 @@ macOS / Linux 尚未在真机构建，已知待验证点：
 | `cc1.exe` 无法启动 | 缺 `libgcc_s_seh-1.dll` / `libwinpthread-1.dll` | 从 gcc-libs 包取运行时 DLL |
 | `default-manifest.o` 缺失 | 少 `windows-default-manifest` 包 | 补该包 |
 | `tauri bundle` 找不到 `target/release/causeway.exe` | 用了 `--target` 但 bundle 未带 | bundle 也加 `--target x86_64-pc-windows-gnu` |
+| 拷到别处的 exe 双击后无窗口、无日志、无 `runtime.json`，进程却一直不退出 | GNU 构建的 exe 动态依赖同目录 `WebView2Loader.dll`，缺失时停在 csrss 硬错误对话框上等待 | exe 与 DLL 一起分发；安装包已自动处理 |

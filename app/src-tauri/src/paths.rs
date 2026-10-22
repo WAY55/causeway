@@ -38,6 +38,21 @@ pub fn runtime_path() -> PathBuf {
     data_dir().join("runtime.json")
 }
 
+/// 历史命令（最近执行的命令，供「历史命令」窗格使用）
+pub fn history_path() -> PathBuf {
+    data_dir().join("history.json")
+}
+
+/// 常用命令（用户收藏的命令片段）
+pub fn snippets_path() -> PathBuf {
+    data_dir().join("snippets.json")
+}
+
+/// 界面状态（主题、窗格布局与尺寸）
+pub fn ui_path() -> PathBuf {
+    data_dir().join("ui.json")
+}
+
 pub fn known_hosts_path() -> PathBuf {
     data_dir().join("known_hosts")
 }

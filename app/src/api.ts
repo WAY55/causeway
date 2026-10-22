@@ -59,6 +59,44 @@ export interface McpStatus {
   url: string;
 }
 
+export type SessionStatus = "connecting" | "open" | "closed";
+
+/** 一个终端会话。id 与主机解耦，同一主机可以并存多个会话。 */
+export interface SessionInfo {
+  id: string;
+  hostId: string;
+  hostName: string;
+  address: string;
+  title: string;
+  kind: "shell" | "session" | string;
+  status: SessionStatus;
+  since: string;
+  message: string;
+}
+
+export type HistorySource = "terminal" | "exec" | "snippet";
+
+export interface HistoryEntry {
+  id: string;
+  command: string;
+  hostId: string;
+  hostName: string;
+  source: HistorySource | string;
+  exitCode: number | null;
+  /** Unix 毫秒 */
+  at: number;
+}
+
+export interface Snippet {
+  id: string;
+  name: string;
+  command: string;
+  group: string;
+  uses: number;
+  createdAt: number;
+  lastUsedAt: number;
+}
+
 export interface AppInfo {
   version: string;
   dataDir: string;
@@ -82,13 +120,42 @@ export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
 
-  shellOpen: (hostId: string, cols: number, rows: number) =>
-    invoke<string>("shell_open", { hostId, cols, rows }),
+  shellOpen: (hostId: string, cols: number, rows: number, sessionId: string, title?: string) =>
+    invoke<SessionInfo>("shell_open", { hostId, cols, rows, sessionId, title: title ?? null }),
   shellWrite: (sessionId: string, data: string) =>
     invoke<void>("shell_write", { sessionId, data }),
   shellResize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("shell_resize", { sessionId, cols, rows }),
   shellClose: (sessionId: string) => invoke<void>("shell_close", { sessionId }),
+  sessionList: () => invoke<SessionInfo[]>("session_list"),
+  sessionRename: (sessionId: string, title: string) =>
+    invoke<SessionInfo>("session_rename", { sessionId, title }),
+
+  historyList: () => invoke<HistoryEntry[]>("history_list"),
+  historyPush: (entry: {
+    command: string;
+    hostId?: string;
+    hostName?: string;
+    source?: HistorySource;
+    exitCode?: number | null;
+  }) =>
+    invoke<HistoryEntry[]>("history_push", {
+      command: entry.command,
+      hostId: entry.hostId ?? null,
+      hostName: entry.hostName ?? null,
+      source: entry.source ?? null,
+      exitCode: entry.exitCode ?? null,
+    }),
+  historyRemove: (id: string) => invoke<HistoryEntry[]>("history_remove", { id }),
+  historyClear: () => invoke<void>("history_clear"),
+
+  snippetList: () => invoke<Snippet[]>("snippet_list"),
+  snippetSave: (snippet: Snippet) => invoke<Snippet>("snippet_save", { snippet }),
+  snippetDelete: (id: string) => invoke<Snippet[]>("snippet_delete", { id }),
+  snippetTouch: (id: string) => invoke<Snippet[]>("snippet_touch", { id }),
+
+  uiGet: () => invoke<unknown>("ui_get"),
+  uiSave: (ui: unknown) => invoke<void>("ui_save", { ui }),
 
   execCommand: (hostId: string, command: string, timeoutMs?: number) =>
     invoke<ExecResult>("exec_command", { hostId, command, timeoutMs: timeoutMs ?? null }),
@@ -112,7 +179,6 @@ export const api = {
     invoke<TunnelInfo>("tunnel_start", { hostId, localPort, remoteHost, remotePort }),
   tunnelStop: (tunnelId: string) => invoke<void>("tunnel_stop", { tunnelId }),
   tunnelList: () => invoke<TunnelInfo[]>("tunnel_list"),
-  listSessions: () => invoke<unknown[]>("list_sessions"),
 
   mcpStatus: () => invoke<McpStatus>("mcp_status"),
   mcpStart: () => invoke<McpStatus>("mcp_start"),
@@ -134,6 +200,16 @@ export function onSshClosed(handler: (sessionId: string, reason: string) => void
   return listen<{ sessionId: string; reason: string }>("ssh:closed", (event) => {
     handler(event.payload.sessionId, event.payload.reason);
   });
+}
+
+/** 后端会话状态机广播：connecting / open / closed */
+export function onSessionStatus(
+  handler: (patch: { sessionId: string; status: SessionStatus; message: string; session?: SessionInfo }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ sessionId: string; status: SessionStatus; message: string; session?: SessionInfo }>(
+    "session:status",
+    (event) => handler(event.payload),
+  );
 }
 
 export function onMcpConfirm(handler: (req: ConfirmRequest) => void): Promise<UnlistenFn> {

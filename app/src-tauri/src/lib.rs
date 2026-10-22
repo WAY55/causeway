@@ -5,6 +5,7 @@ mod mcp;
 mod model;
 mod paths;
 mod secret;
+mod session;
 mod ssh;
 mod state;
 mod store;
@@ -28,9 +29,21 @@ pub fn run() {
             {
                 let hosts = store::load_hosts();
                 let settings = store::load_settings();
-                log_info!("数据目录 {}，载入 {} 台主机", dir.display(), hosts.len());
+                let history = store::load_history();
+                let snippets = store::load_snippets();
+                let ui = store::load_ui();
+                log_info!(
+                    "数据目录 {}，载入 {} 台主机 / {} 条历史 / {} 条常用",
+                    dir.display(),
+                    hosts.len(),
+                    history.len(),
+                    snippets.len()
+                );
                 *state.hosts.lock().unwrap() = hosts;
                 *state.settings.lock().unwrap() = settings;
+                *state.history.lock().unwrap() = history;
+                *state.snippets.lock().unwrap() = snippets;
+                *state.ui.lock().unwrap() = ui;
             }
 
             app.manage(state.clone());
@@ -74,6 +87,8 @@ pub fn run() {
             commands::shell_write,
             commands::shell_resize,
             commands::shell_close,
+            commands::session_list,
+            commands::session_rename,
             commands::exec_command,
             commands::sftp_list,
             commands::sftp_read,
@@ -86,7 +101,16 @@ pub fn run() {
             commands::tunnel_start,
             commands::tunnel_stop,
             commands::tunnel_list,
-            commands::list_sessions,
+            commands::history_list,
+            commands::history_push,
+            commands::history_remove,
+            commands::history_clear,
+            commands::snippet_list,
+            commands::snippet_save,
+            commands::snippet_delete,
+            commands::snippet_touch,
+            commands::ui_get,
+            commands::ui_save,
             commands::mcp_status,
             commands::mcp_start,
             commands::mcp_stop,

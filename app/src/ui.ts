@@ -1,9 +1,11 @@
+/** 通用 UI 工具：提示、转义、图标、弹层、对话框。 */
+
 export function toast(message: string, isError = false): void {
   const node = document.createElement("div");
   node.className = `toast${isError ? " err" : ""}`;
   node.textContent = message;
   document.body.appendChild(node);
-  window.setTimeout(() => node.remove(), isError ? 6000 : 3200);
+  window.setTimeout(() => node.remove(), isError ? 6000 : 3000);
 }
 
 export function escapeHtml(value: string): string {
@@ -27,4 +29,251 @@ export interface View {
 export function simpleView(root: HTMLElement, html: string): View {
   root.innerHTML = html;
   return { dispose: () => undefined };
+}
+
+export function relativeTime(epochMs: number): string {
+  if (!epochMs) return "-";
+  const diff = Date.now() - epochMs;
+  if (diff < 45_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.round(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.round(diff / 3_600_000)} 小时前`;
+  const date = new Date(epochMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  if (date.getFullYear() === new Date().getFullYear()) {
+    return `${date.getMonth() + 1}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+export function durationSince(startedAt: string): string {
+  const started = Date.parse(startedAt);
+  if (Number.isNaN(started)) return "-";
+  const seconds = Math.max(0, Math.round((Date.now() - started) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
+}
+
+/* ------------------------------------------------------------------ 图标 */
+
+const ICONS: Record<string, string> = {
+  terminal: '<path d="M4 5.5h12v9H4z"/><path d="M6.5 9.5l1.8 1.8-1.8 1.8M10.5 13.2h3"/>',
+  sessions: '<rect x="3" y="4" width="14" height="4.2" rx="1.2"/><rect x="3" y="11.8" width="14" height="4.2" rx="1.2"/>',
+  history: '<circle cx="10" cy="10" r="6.4"/><path d="M10 6.4V10l2.4 1.6"/>',
+  snippets: '<path d="M5 3.4h10v13.2l-5-3.2-5 3.2z"/>',
+  host: '<rect x="3.5" y="4" width="13" height="6" rx="1.4"/><rect x="3.5" y="12" width="13" height="4.4" rx="1.4"/><path d="M6.4 7h.01M6.4 14.2h.01"/>',
+  plus: '<path d="M10 4.6v10.8M4.6 10h10.8"/>',
+  close: '<path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/>',
+  pencil: '<path d="M12.4 4.2l3.4 3.4-8 8H4.4v-3.4z"/>',
+  trash: '<path d="M4.6 6.2h10.8M8 6.2V4.6h4v1.6M6.2 6.2l.7 9h6.2l.7-9"/>',
+  play: '<path d="M7.2 5.4l7 4.6-7 4.6z"/>',
+  copy: '<rect x="7" y="7" width="8.4" height="8.4" rx="1.4"/><path d="M12.6 4.6H6a1.4 1.4 0 0 0-1.4 1.4v6.6"/>',
+  gear:
+    '<circle cx="10" cy="10" r="2.4"/><path d="M10 3.4v2M10 14.6v2M4.2 10h2M13.8 10h2M5.9 5.9l1.4 1.4M12.7 12.7l1.4 1.4M14.1 5.9l-1.4 1.4M7.3 12.7l-1.4 1.4"/>',
+  palette:
+    '<path d="M10 3.4a6.6 6.6 0 1 0 0 13.2c1 0 1.4-.7 1.4-1.4 0-.9-.7-1.2-.7-2 0-.7.6-1.2 1.3-1.2h1c1.6 0 2.6-1 2.6-2.6A6 6 0 0 0 10 3.4z"/><circle cx="7" cy="8.2" r=".9"/><circle cx="10" cy="6.8" r=".9"/><circle cx="12.8" cy="8.6" r=".9"/>',
+  search: '<circle cx="9" cy="9" r="4.6"/><path d="M12.6 12.6L16 16"/>',
+  right: '<path d="M7.6 5.4L12.2 10l-4.6 4.6"/>',
+  down: '<path d="M5.4 7.6L10 12.2l4.6-4.6"/>',
+  dockLeft: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M8.4 4.4v11.2"/>',
+  dockRight: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M11.6 4.4v11.2"/>',
+  dockBottom: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M3.2 11.6h13.6"/>',
+  layout: '<rect x="3.2" y="4.4" width="13.6" height="11.2" rx="1.6"/><path d="M3.2 8.2h13.6M8.4 8.2v7.4"/>',
+  layers: '<path d="M10 3.6l6.4 3.2-6.4 3.2L3.6 6.8z"/><path d="M3.6 10.4L10 13.6l6.4-3.2"/>',
+  refresh: '<path d="M15.4 10a5.4 5.4 0 1 1-1.7-3.9"/><path d="M15.6 4.2v2.8h-2.8"/>',
+  clear: '<path d="M4.6 6.2h10.8M8 6.2V4.6h4v1.6M6.2 6.2l.7 9h6.2l.7-9"/>',
+  check: '<path d="M4.8 10.6l3.2 3.2 7.2-7.6"/>',
+  dot: '<circle cx="10" cy="10" r="3.2"/>',
+};
+
+export function icon(name: keyof typeof ICONS | string, size = 14): string {
+  const path = ICONS[name] ?? ICONS.dot;
+  return `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+}
+
+/* ------------------------------------------------------------------ 弹层 */
+
+let activePopover: { node: HTMLElement; anchor: HTMLElement; close: () => void } | null = null;
+
+export function closePopover(): void {
+  activePopover?.close();
+  activePopover = null;
+}
+
+/** 当前是否有弹层打开；传 anchor 时只判断是不是这个锚点开的。 */
+export function isPopoverOpen(anchor?: HTMLElement): boolean {
+  if (!activePopover) return false;
+  return anchor ? activePopover.anchor === anchor : true;
+}
+
+/**
+ * 以按钮为锚点弹出面板。
+ *
+ * 定位：优先向下；下方放不下（典型是状态栏上的按钮）就翻到锚点上方，
+ * 再不行就夹在视口内并限制高度，避免菜单被窗口边缘裁掉。
+ * 关闭：点击弹层外部、按 Esc、窗口尺寸变化。
+ */
+export function popover(anchor: HTMLElement, content: HTMLElement, options: { align?: "left" | "right"; width?: number } = {}): void {
+  closePopover();
+  const layer = document.createElement("div");
+  layer.className = "popover-layer";
+  layer.appendChild(content);
+  document.body.appendChild(layer);
+
+  const margin = 8;
+  const gap = 6;
+  const rect = anchor.getBoundingClientRect();
+  const width = Math.min(options.width ?? content.offsetWidth, window.innerWidth - margin * 2);
+  content.style.position = "fixed";
+  content.style.width = `${width}px`;
+
+  // 先量高度再定位，这样菜单才知道该往上还是往下开
+  const height = content.offsetHeight;
+  const spaceBelow = window.innerHeight - rect.bottom - gap - margin;
+  const spaceAbove = rect.top - gap - margin;
+  const openUp = height > spaceBelow && spaceAbove > spaceBelow;
+
+  const anchorLeft = options.align === "left" ? rect.left : rect.right - width;
+  const left = Math.min(Math.max(margin, anchorLeft), window.innerWidth - width - margin);
+
+  let top = openUp ? rect.top - height - gap : rect.bottom + gap;
+  top = Math.min(Math.max(margin, top), Math.max(margin, window.innerHeight - height - margin));
+
+  content.style.top = `${Math.round(top)}px`;
+  content.style.left = `${Math.round(left)}px`;
+  content.style.maxHeight = `${Math.max(160, window.innerHeight - margin * 2)}px`;
+  content.style.overflowY = "auto";
+  content.dataset.side = openUp ? "top" : "bottom";
+
+  const close = () => {
+    layer.remove();
+    document.removeEventListener("pointerdown", onDown, true);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("resize", close);
+    if (activePopover?.node === content) activePopover = null;
+  };
+  const onDown = (event: PointerEvent) => {
+    const target = event.target as Node;
+    // 点锚点交给按钮自己的 click 处理，实现「再点一次收起」
+    if (content.contains(target) || anchor.contains(target)) return;
+    close();
+  };
+  const onKey = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      close();
+    }
+  };
+  document.addEventListener("pointerdown", onDown, true);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("resize", close);
+  activePopover = { node: content, anchor, close };
+}
+
+/* ------------------------------------------------------------------ 对话框 */
+
+interface DialogAction {
+  label: string;
+  primary?: boolean;
+  danger?: boolean;
+  value?: string;
+}
+
+export function dialog(options: {
+  title: string;
+  body?: string;
+  fields?: Array<{ id: string; label?: string; value?: string; placeholder?: string; multiline?: boolean; hint?: string }>;
+  actions: DialogAction[];
+}): Promise<{ action: string; values: Record<string, string> } | null> {
+  return new Promise((resolve) => {
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    const fieldsHtml = (options.fields ?? [])
+      .map((f) => {
+        const input = f.multiline
+          ? `<textarea data-field="${f.id}" rows="4" placeholder="${escapeHtml(f.placeholder ?? "")}">${escapeHtml(f.value ?? "")}</textarea>`
+          : `<input data-field="${f.id}" value="${escapeHtml(f.value ?? "")}" placeholder="${escapeHtml(f.placeholder ?? "")}" />`;
+        return `<label class="field">${f.label ? `<span>${escapeHtml(f.label)}</span>` : ""}${input}${
+          f.hint ? `<span class="field-hint">${escapeHtml(f.hint)}</span>` : ""
+        }</label>`;
+      })
+      .join("");
+
+    mask.innerHTML = `
+      <div class="modal">
+        <h3>${escapeHtml(options.title)}</h3>
+        ${options.body ? `<p class="modal-body">${options.body}</p>` : ""}
+        ${fieldsHtml}
+        <div class="modal-actions">
+          ${options.actions
+            .map(
+              (a, i) =>
+                `<button data-action-index="${i}" class="${a.primary ? "primary" : ""}${a.danger ? " danger" : ""}">${escapeHtml(a.label)}</button>`,
+            )
+            .join("")}
+        </div>
+      </div>`;
+    document.body.appendChild(mask);
+    const first = mask.querySelector<HTMLInputElement>("input,textarea");
+    first?.focus();
+    first?.select?.();
+
+    const finish = (result: { action: string; values: Record<string, string> } | null) => {
+      mask.remove();
+      document.removeEventListener("keydown", onKey, true);
+      resolve(result);
+    };
+    const collect = () => {
+      const values: Record<string, string> = {};
+      mask.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-field]").forEach((node) => {
+        values[node.dataset.field as string] = node.value;
+      });
+      return values;
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        finish(null);
+      }
+      if (event.key === "Enter" && (event.target as HTMLElement).tagName !== "TEXTAREA") {
+        event.preventDefault();
+        const primary = options.actions.findIndex((a) => a.primary);
+        finish({ action: options.actions[primary >= 0 ? primary : 0].label, values: collect() });
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+
+    mask.querySelectorAll<HTMLButtonElement>("[data-action-index]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const action = options.actions[Number(button.dataset.actionIndex)];
+        finish({ action: action.label, values: collect() });
+      });
+    });
+    mask.addEventListener("pointerdown", (event) => {
+      if (event.target === mask) finish(null);
+    });
+  });
+}
+
+export async function promptText(title: string, value = "", label = ""): Promise<string | null> {
+  const result = await dialog({
+    title,
+    fields: [{ id: "text", label, value }],
+    actions: [
+      { label: "取消" },
+      { label: "确定", primary: true },
+    ],
+  });
+  if (!result || result.action === "取消") return null;
+  return result.values.text ?? null;
+}
+
+export function confirmDialog(title: string, body: string, confirmLabel = "确定"): Promise<boolean> {
+  return dialog({
+    title,
+    body: escapeHtml(body),
+    actions: [{ label: "取消" }, { label: confirmLabel, primary: true, danger: true }],
+  }).then((result) => Boolean(result && result.action === confirmLabel));
 }

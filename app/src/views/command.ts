@@ -1,19 +1,23 @@
 import { api, type Host } from "../api";
+import { pushHistory } from "../stores/history";
 import { errorText, type View } from "../ui";
 
 export function mountCommand(root: HTMLElement, host: Host): View {
   root.innerHTML = `
-    <div class="panel">
-      <label class="field">
-        <span>一次性命令（非交互执行）</span>
-        <textarea id="cmd-input" rows="3" placeholder="例如：uname -a && df -h"></textarea>
-      </label>
-      <div class="row end">
-        <span class="hint" id="cmd-status"></span>
-        <button class="primary" id="cmd-run">执行</button>
+    <div class="tool-grid">
+      <div class="panel">
+        <label class="field">
+          <span>一次性命令（非交互执行，独立 SSH 连接）</span>
+          <textarea id="cmd-input" rows="3" placeholder="例如：uname -a && df -h"></textarea>
+        </label>
+        <div class="row end">
+          <span class="hint" id="cmd-status"></span>
+          <button class="primary" id="cmd-run">执行</button>
+        </div>
+        <div class="hint">执行的命令会自动进入「历史命令」窗格。</div>
       </div>
+      <pre class="output" id="cmd-out">等待执行…</pre>
     </div>
-    <pre class="output" id="cmd-out" style="margin-top:12px">等待执行…</pre>
   `;
 
   const input = root.querySelector<HTMLTextAreaElement>("#cmd-input")!;
@@ -30,10 +34,17 @@ export function mountCommand(root: HTMLElement, host: Host): View {
     out.textContent = "";
     try {
       const result = await api.execCommand(host.id, command);
+      void pushHistory({
+        command,
+        hostId: host.id,
+        hostName: host.name,
+        source: "exec",
+        exitCode: result.exitCode,
+      });
       if (disposed) return;
       const parts: string[] = [];
       if (result.stdout) parts.push(result.stdout.replace(/\s+$/, ""));
-      if (result.stderr) parts.push(`\x1b[31m[stderr]\x1b[0m\n${result.stderr.replace(/\s+$/, "")}`);
+      if (result.stderr) parts.push(`[stderr]\n${result.stderr.replace(/\s+$/, "")}`);
       if (!parts.length) parts.push("（无输出）");
       out.textContent = parts.join("\n\n");
       const flags = [

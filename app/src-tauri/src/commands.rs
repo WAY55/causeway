@@ -6,7 +6,8 @@ use tauri::State;
 
 use crate::mcp;
 use crate::mcp::tools::target_for;
-use crate::model::{Host, SessionInfo, Settings, TunnelInfo};
+use crate::model::{HistoryEntry, Host, SessionInfo, Settings, Snippet, TunnelInfo};
+use crate::session;
 use crate::ssh::svc::{self, SftpOp};
 use crate::state::AppState;
 use crate::{paths, secret, store};
@@ -65,7 +66,9 @@ pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(
         store::save_hosts(&hosts).map_err(|e| e.to_string())?;
     }
     secret::delete(&host_id).ok();
-    state.sessions.lock().unwrap().retain(|s| s.host_id != host_id);
+    let state = local_state(&state);
+    session::close_host(&state, &host_id);
+    state.sftps.lock().unwrap().remove(&host_id);
     Ok(())
 }
 
@@ -96,7 +99,7 @@ pub fn save_settings(
     Ok(settings)
 }
 
-// ------------------------------------------------------------------ 终端
+// ------------------------------------------------------------------ 终端会话
 
 #[tauri::command]
 pub async fn shell_open(
@@ -104,36 +107,45 @@ pub async fn shell_open(
     host_id: String,
     cols: u32,
     rows: u32,
-) -> Result<String, String> {
+    session_id: Option<String>,
+    title: Option<String>,
+) -> Result<SessionInfo, String> {
     let state = local_state(&state);
-    if state.shells.lock().unwrap().contains_key(&host_id) {
-        return Ok(host_id);
-    }
+    let host = store::find_host(&state.hosts.lock().unwrap(), &host_id).map_err(|e| e.to_string())?;
     let target = target_for(&state, &host_id)?;
-    let app = state.app.clone();
-    let id = host_id.clone();
-    let handle = blocking(move || Ok(svc::start_shell(app, id, target, cols.max(20), rows.max(5))))
-        .await?;
-    state.shells.lock().unwrap().insert(host_id.clone(), handle);
 
-    let name = state
-        .hosts
-        .lock()
-        .unwrap()
-        .iter()
-        .find(|h| h.id == host_id)
-        .map(|h| h.name.clone())
-        .unwrap_or_default();
-    let mut sessions = state.sessions.lock().unwrap();
-    sessions.retain(|s| s.host_id != host_id);
-    sessions.push(SessionInfo {
-        id: host_id.clone(),
-        host_id: host_id.clone(),
-        host_name: name,
-        kind: "shell".to_string(),
-        since: chrono::Local::now().to_rfc3339(),
-    });
-    Ok(host_id)
+    // 会话 id 由前端生成：终端在 invoke 返回前就可能收到数据，
+    // 先确定 id 才能保证首屏输出不丢。
+    let session_id = session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let label = title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| host.name.clone());
+    let info = SessionInfo::new(
+        session_id.clone(),
+        &host,
+        label,
+        "shell",
+        session::STATUS_CONNECTING,
+    );
+
+    let app = state.app.clone();
+    let id = session_id.clone();
+    let hook_state = state.clone();
+    let hook_id = session_id.clone();
+    let hook = move |status: &str, message: &str| {
+        session::set_status(&hook_state, &hook_id, status, message);
+    };
+
+    let handle = blocking(move || Ok(svc::start_shell(app, id, target, cols.max(20), rows.max(5), hook)))
+        .await?;
+
+    state.shells.lock().unwrap().insert(session_id.clone(), handle);
+    session::register(&state, info.clone());
+    Ok(info)
 }
 
 #[tauri::command]
@@ -170,15 +182,33 @@ pub fn shell_resize(
 
 #[tauri::command]
 pub fn shell_close(state: State<'_, Arc<AppState>>, session_id: String) -> Result<(), String> {
-    if let Some(handle) = state.shells.lock().unwrap().remove(&session_id) {
-        let _ = handle.tx.send(svc::ShellCmd::Close);
-    }
-    state
-        .sessions
-        .lock()
-        .unwrap()
-        .retain(|s| s.host_id != session_id);
+    session::close(&local_state(&state), &session_id);
     Ok(())
+}
+
+#[tauri::command]
+pub fn session_list(state: State<'_, Arc<AppState>>) -> Vec<SessionInfo> {
+    session::list(&local_state(&state))
+}
+
+#[tauri::command]
+pub fn session_rename(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    title: String,
+) -> Result<SessionInfo, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("标题不能为空".to_string());
+    }
+    let state = local_state(&state);
+    let mut sessions = state.sessions.lock().unwrap();
+    let info = sessions
+        .iter_mut()
+        .find(|s| s.id == session_id)
+        .ok_or_else(|| "会话不存在".to_string())?;
+    info.title = title.to_string();
+    Ok(info.clone())
 }
 
 // ------------------------------------------------------------------ 命令
@@ -370,9 +400,162 @@ pub fn tunnel_list(state: State<'_, Arc<AppState>>) -> Vec<TunnelInfo> {
         .collect()
 }
 
+// ------------------------------------------------------------------ 历史命令
+
+const HISTORY_LIMIT: usize = 500;
+
 #[tauri::command]
-pub fn list_sessions(state: State<'_, Arc<AppState>>) -> Vec<SessionInfo> {
-    state.sessions.lock().unwrap().clone()
+pub fn history_list(state: State<'_, Arc<AppState>>) -> Vec<HistoryEntry> {
+    state.history.lock().unwrap().clone()
+}
+
+/// 追加历史。与上一条完全相同时只更新时间，避免重复刷屏。
+#[tauri::command]
+pub fn history_push(
+    state: State<'_, Arc<AppState>>,
+    command: String,
+    host_id: Option<String>,
+    host_name: Option<String>,
+    source: Option<String>,
+    exit_code: Option<i32>,
+) -> Result<Vec<HistoryEntry>, String> {
+    let command = command.trim().to_string();
+    if command.is_empty() {
+        return Ok(state.history.lock().unwrap().clone());
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let host = host_id.unwrap_or_default();
+    let source = source.unwrap_or_else(|| "exec".to_string());
+    let mut history = state.history.lock().unwrap();
+
+    let same_as_last = history
+        .first()
+        .map(|f| f.command == command && f.host_id == host)
+        .unwrap_or(false);
+
+    if same_as_last {
+        if let Some(first) = history.first_mut() {
+            first.at = now;
+            first.exit_code = exit_code;
+            first.source = source;
+        }
+    } else {
+        history.insert(
+            0,
+            HistoryEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                command,
+                host_id: host,
+                host_name: host_name.unwrap_or_default(),
+                source,
+                exit_code,
+                at: now,
+            },
+        );
+        history.truncate(HISTORY_LIMIT);
+    }
+
+    let snapshot = history.clone();
+    drop(history);
+    store::save_history(&snapshot).map_err(|e| e.to_string())?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn history_remove(state: State<'_, Arc<AppState>>, id: String) -> Result<Vec<HistoryEntry>, String> {
+    let mut history = state.history.lock().unwrap();
+    history.retain(|h| h.id != id);
+    let snapshot = history.clone();
+    drop(history);
+    store::save_history(&snapshot).map_err(|e| e.to_string())?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn history_clear(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.history.lock().unwrap().clear();
+    store::save_history(&[]).map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------------ 常用命令
+
+#[tauri::command]
+pub fn snippet_list(state: State<'_, Arc<AppState>>) -> Vec<Snippet> {
+    state.snippets.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn snippet_save(state: State<'_, Arc<AppState>>, mut snippet: Snippet) -> Result<Snippet, String> {
+    snippet.name = snippet.name.trim().to_string();
+    snippet.command = snippet.command.trim().to_string();
+    if snippet.command.is_empty() {
+        return Err("命令内容不能为空".to_string());
+    }
+    if snippet.name.is_empty() {
+        snippet.name = snippet.command.chars().take(24).collect();
+    }
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut snippets = state.snippets.lock().unwrap();
+    if snippet.id.trim().is_empty() {
+        snippet.id = uuid::Uuid::new_v4().to_string();
+        snippet.created_at = now;
+        snippets.push(snippet.clone());
+    } else {
+        match snippets.iter_mut().find(|s| s.id == snippet.id) {
+            Some(existing) => {
+                snippet.created_at = existing.created_at;
+                snippet.uses = existing.uses;
+                snippet.last_used_at = existing.last_used_at;
+                *existing = snippet.clone();
+            }
+            None => {
+                snippet.created_at = now;
+                snippets.push(snippet.clone());
+            }
+        }
+    }
+    let snapshot = snippets.clone();
+    drop(snippets);
+    store::save_snippets(&snapshot).map_err(|e| e.to_string())?;
+    Ok(snippet)
+}
+
+#[tauri::command]
+pub fn snippet_delete(state: State<'_, Arc<AppState>>, id: String) -> Result<Vec<Snippet>, String> {
+    let mut snippets = state.snippets.lock().unwrap();
+    snippets.retain(|s| s.id != id);
+    let snapshot = snippets.clone();
+    drop(snippets);
+    store::save_snippets(&snapshot).map_err(|e| e.to_string())?;
+    Ok(snapshot)
+}
+
+/// 使用计数 +1，用于「常用」排序
+#[tauri::command]
+pub fn snippet_touch(state: State<'_, Arc<AppState>>, id: String) -> Result<Vec<Snippet>, String> {
+    let mut snippets = state.snippets.lock().unwrap();
+    if let Some(s) = snippets.iter_mut().find(|s| s.id == id) {
+        s.uses += 1;
+        s.last_used_at = chrono::Utc::now().timestamp_millis();
+    }
+    let snapshot = snippets.clone();
+    drop(snippets);
+    store::save_snippets(&snapshot).map_err(|e| e.to_string())?;
+    Ok(snapshot)
+}
+
+// ------------------------------------------------------------------ 界面状态
+
+#[tauri::command]
+pub fn ui_get(state: State<'_, Arc<AppState>>) -> Value {
+    state.ui.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn ui_save(state: State<'_, Arc<AppState>>, ui: Value) -> Result<(), String> {
+    store::save_ui(&ui).map_err(|e| e.to_string())?;
+    *state.ui.lock().unwrap() = ui;
+    Ok(())
 }
 
 // ------------------------------------------------------------------ MCP

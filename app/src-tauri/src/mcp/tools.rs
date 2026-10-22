@@ -291,7 +291,7 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             }
             secret::delete(&id).ok();
             state.sftps.lock().unwrap().remove(&id);
-            state.shells.lock().unwrap().remove(&id);
+            crate::session::close_host(state, &id);
             Ok(json!({ "deleted": id }))
         }
         "ssh_connect" => {
@@ -302,32 +302,23 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 crate::ssh::conn::probe(&target).map_err(|e| e.to_string())
             })
             .await?;
-            let host_name = {
-                let hosts = state.hosts.lock().unwrap();
-                hosts.iter().find(|h| h.id == host_id).map(|h| h.name.clone()).unwrap_or_default()
-            };
-            let info = SessionInfo {
-                id: uuid::Uuid::new_v4().to_string(),
-                host_id: host_id.clone(),
-                host_name,
-                kind: "session".to_string(),
-                since: chrono::Local::now().to_rfc3339(),
-            };
-            {
-                let mut sessions = state.sessions.lock().unwrap();
-                sessions.retain(|x| x.host_id != host_id);
-                sessions.push(info.clone());
-            }
+            let host = store::find_host(&state.hosts.lock().unwrap(), &host_id)
+                .map_err(|e| e.to_string())?;
+            let info = SessionInfo::new(
+                uuid::Uuid::new_v4().to_string(),
+                &host,
+                host.name.clone(),
+                "session",
+                crate::session::STATUS_OPEN,
+            );
+            crate::session::register(state, info.clone());
             Ok(json!({ "session": info, "elapsedMs": elapsed }))
         }
         "ssh_disconnect" => {
             let host_id = s(args, "host_id");
             gate(state, name, &format!("断开主机 {host_id}")).await?;
-            state.sessions.lock().unwrap().retain(|x| x.host_id != host_id);
             state.sftps.lock().unwrap().remove(&host_id);
-            if let Some(shell) = state.shells.lock().unwrap().remove(&host_id) {
-                let _ = shell.tx.send(svc::ShellCmd::Close);
-            }
+            crate::session::close_host(state, &host_id);
             Ok(json!({ "disconnected": host_id }))
         }
         "ssh_exec" => {

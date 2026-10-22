@@ -1,0 +1,467 @@
+/**
+ * 开发期浏览器垫片（仅 `npm run dev` 且不在 Tauri 里时加载）。
+ *
+ * 目的：让界面设计可以在普通浏览器里预览与截图——窗格布局、主题切换、
+ * 多会话状态机全都能跑，只有真正的 SSH 连接是假的。
+ * 打包进 Tauri 时 `__TAURI_INTERNALS__` 一定存在，这段代码不会加载。
+ */
+
+import type { HistoryEntry, SessionInfo, Snippet } from "./api";
+
+interface TauriInternals {
+  transformCallback(callback: (event: unknown) => void, once?: boolean): number;
+  invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
+  convertFileSrc(path: string): string;
+}
+
+type Handler = (event: unknown) => void;
+
+const callbacks = new Map<number, Handler>();
+const listeners = new Map<string, Set<number>>();
+
+let callbackSeq = 1;
+let eventSeq = 1;
+
+function emit(event: string, payload: unknown): void {
+  const ids = listeners.get(event);
+  if (!ids) return;
+  for (const id of ids) {
+    const handler = callbacks.get(id);
+    if (handler) handler({ event, id, payload });
+  }
+}
+
+const STORAGE = "causeway.dev-mock";
+
+interface MockHost {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  auth: "password" | "key";
+  privateKeyPath: string;
+  group: string;
+  tags: string[];
+  note: string;
+  connectTimeoutMs: number;
+  hasPassword: boolean;
+}
+
+interface MockState {
+  hosts: MockHost[];
+  sessions: SessionInfo[];
+  history: HistoryEntry[];
+  snippets: Snippet[];
+  ui: unknown;
+  settings: {
+    writePolicy: "confirm" | "allow" | "deny";
+    execTimeoutMs: number;
+    connectTimeoutMs: number;
+    mcp: { enabled: boolean; port: number; token: string };
+  };
+}
+
+function seed(): MockState {
+  const hosts: MockHost[] = [
+    {
+      id: "h-web",
+      name: "生产 Web",
+      host: "10.20.0.11",
+      port: 22,
+      username: "deploy",
+      auth: "password",
+      privateKeyPath: "",
+      group: "生产",
+      tags: ["nginx"],
+      note: "",
+      connectTimeoutMs: 15000,
+      hasPassword: true,
+    },
+    {
+      id: "h-db",
+      name: "主库 MySQL",
+      host: "10.20.0.24",
+      port: 22,
+      username: "root",
+      auth: "key",
+      privateKeyPath: "~/.ssh/id_ed25519",
+      group: "生产",
+      tags: ["db"],
+      note: "",
+      connectTimeoutMs: 15000,
+      hasPassword: false,
+    },
+    {
+      id: "h-stage",
+      name: "预发环境",
+      host: "10.30.1.7",
+      port: 2222,
+      username: "ops",
+      auth: "password",
+      privateKeyPath: "",
+      group: "测试",
+      tags: [],
+      note: "",
+      connectTimeoutMs: 15000,
+      hasPassword: true,
+    },
+    {
+      id: "h-edge",
+      name: "跳板机",
+      host: "bastion.example.com",
+      port: 22,
+      username: "zeng",
+      auth: "key",
+      privateKeyPath: "~/.ssh/id_rsa",
+      group: "网络",
+      tags: ["bastion"],
+      note: "",
+      connectTimeoutMs: 15000,
+      hasPassword: false,
+    },
+  ];
+
+  const now = Date.now();
+  const history: HistoryEntry[] = [
+    { command: "systemctl status nginx --no-pager", hostName: "生产 Web", hostId: "h-web", source: "terminal", exitCode: 0, at: now - 42_000 },
+    { command: "df -h", hostName: "生产 Web", hostId: "h-web", source: "terminal", exitCode: 0, at: now - 5 * 60_000 },
+    { command: "tail -n 100 /var/log/nginx/error.log", hostName: "生产 Web", hostId: "h-web", source: "exec", exitCode: 0, at: now - 22 * 60_000 },
+    { command: "docker ps --format '{{.Names}}\\t{{.Status}}'", hostName: "预发环境", hostId: "h-stage", source: "exec", exitCode: 0, at: now - 66 * 60_000 },
+    { command: "mysql -e 'show processlist'", hostName: "主库 MySQL", hostId: "h-db", source: "terminal", exitCode: 1, at: now - 3 * 3600_000 },
+  ].map((entry, index) => ({ id: `hist-${index}`, ...entry })) as HistoryEntry[];
+
+  const snippets: Snippet[] = [
+    {
+      id: "sn-1",
+      name: "磁盘占用",
+      command: "df -h",
+      group: "巡检",
+      uses: 12,
+      createdAt: now - 86400_000,
+      lastUsedAt: now - 3600_000,
+    },
+    {
+      id: "sn-2",
+      name: "占用最高的进程",
+      command: "ps aux --sort=-%cpu | head -n 10",
+      group: "巡检",
+      uses: 7,
+      createdAt: now - 86400_000,
+      lastUsedAt: now - 7200_000,
+    },
+    {
+      id: "sn-3",
+      name: "查看 nginx 错误日志",
+      command: "tail -n 200 /var/log/nginx/error.log",
+      group: "日志",
+      uses: 4,
+      createdAt: now - 86400_000,
+      lastUsedAt: now - 5400_000,
+    },
+    {
+      id: "sn-4",
+      name: "重启服务",
+      command: "sudo systemctl restart nginx && systemctl status nginx --no-pager",
+      group: "运维",
+      uses: 2,
+      createdAt: now - 86400_000,
+      lastUsedAt: now - 10800_000,
+    },
+  ];
+
+  return {
+    hosts,
+    sessions: [],
+    history,
+    snippets,
+    ui: null,
+    settings: {
+      writePolicy: "confirm",
+      execTimeoutMs: 60000,
+      connectTimeoutMs: 15000,
+      mcp: { enabled: false, port: 39217, token: "dev-token" },
+    },
+  };
+}
+
+function load(): MockState {
+  const base = seed();
+  try {
+    const raw = localStorage.getItem(STORAGE);
+    if (!raw) return base;
+    const saved = JSON.parse(raw) as Partial<MockState>;
+    return { ...base, ...saved, sessions: [] };
+  } catch {
+    return base;
+  }
+}
+
+export function installMockBackend(): void {
+  const state = load();
+  const save = () => {
+    try {
+      localStorage.setItem(
+        STORAGE,
+        JSON.stringify({ hosts: state.hosts, history: state.history, snippets: state.snippets, ui: state.ui }),
+      );
+    } catch {
+      /* 忽略配额错误 */
+    }
+  };
+
+  const shellTimers = new Map<string, number[]>();
+
+  const internals: TauriInternals = {
+    transformCallback(callback, once) {
+      const id = callbackSeq++;
+      callbacks.set(
+        id,
+        once
+          ? (event) => {
+              callbacks.delete(id);
+              callback(event);
+            }
+          : callback,
+      );
+      return id;
+    },
+    convertFileSrc: (path) => path,
+    async invoke(cmd, args = {}) {
+      const a = args as Record<string, never>;
+      switch (cmd) {
+        case "plugin:event|listen": {
+          const event = a.event as unknown as string;
+          const handlerId = a.handler as unknown as number;
+          let set = listeners.get(event);
+          if (!set) {
+            set = new Set();
+            listeners.set(event, set);
+          }
+          set.add(handlerId);
+          return eventSeq++;
+        }
+        case "plugin:event|unlisten": {
+          const event = a.event as unknown as string;
+          listeners.get(event)?.delete(a.eventId as unknown as number);
+          return null;
+        }
+        case "ui_get":
+          return state.ui;
+        case "ui_save":
+          state.ui = a.ui;
+          save();
+          return null;
+        case "get_hosts":
+          return state.hosts;
+        case "save_host": {
+          const host = a.host as unknown as MockHost;
+          const index = state.hosts.findIndex((item) => item.id === host.id);
+          if (!host.id) host.id = `h-${Date.now()}`;
+          if (index >= 0) state.hosts[index] = host;
+          else state.hosts.push(host);
+          save();
+          return host;
+        }
+        case "delete_host": {
+          state.hosts = state.hosts.filter((item) => item.id !== (a.hostId as unknown as string));
+          save();
+          return null;
+        }
+        case "test_connection":
+          return 42;
+        case "get_settings":
+          return state.settings;
+        case "save_settings":
+          state.settings = a.settings as unknown as MockState["settings"];
+          return state.settings;
+        case "app_info":
+          return {
+            version: "dev",
+            dataDir: "（浏览器预览：内存态）",
+            logPath: "（浏览器预览：内存态）",
+            writePolicy: state.settings.writePolicy,
+          };
+        case "session_list":
+          return state.sessions;
+        case "shell_open": {
+          const sessionId = a.sessionId as unknown as string;
+          const host = state.hosts.find((item) => item.id === (a.hostId as unknown as string));
+          const info: SessionInfo = {
+            id: sessionId,
+            hostId: host?.id ?? "",
+            hostName: host?.name ?? "未知",
+            address: `${host?.username ?? "user"}@${host?.host ?? "127.0.0.1"}:${host?.port ?? 22}`,
+            title: (a.title as unknown as string) || host?.name || "会话",
+            kind: "shell",
+            status: "connecting",
+            since: new Date().toISOString(),
+            message: "",
+          };
+          state.sessions.push(info);
+          const timers: number[] = [];
+          timers.push(
+            window.setTimeout(() => {
+              const target = state.sessions.find((item) => item.id === sessionId);
+              if (!target) return;
+              target.status = "open";
+              emit("session:status", { sessionId, status: "open", message: "", session: target });
+              emit("ssh:data", {
+                sessionId,
+                data: btoa(`Welcome to mock Ubuntu 24.04 LTS (GNU/Linux 6.8.0 x86_64)\r\n\r\n`),
+                });
+              emit("ssh:data", { sessionId, data: btoa(prompt(host)) });
+            }, 320),
+          );
+          shellTimers.set(sessionId, timers);
+          return info;
+        }
+        case "shell_write": {
+          const sessionId = a.sessionId as unknown as string;
+          const text = atob(a.data as unknown as string);
+          const session = state.sessions.find((item) => item.id === sessionId);
+          if (!session) return null;
+          if (text.includes("\r")) {
+            const command = text.replace(/\r/g, "").trim();
+            emit("ssh:data", { sessionId, data: btoa(`\r\n${fakeOutput(command)}\r\n${prompt(state.hosts.find((h) => h.id === session.hostId))}`) });
+          } else {
+            emit("ssh:data", { sessionId, data: btoa(text) });
+          }
+          return null;
+        }
+        case "shell_resize":
+          return null;
+        case "shell_close": {
+          const sessionId = a.sessionId as unknown as string;
+          shellTimers.get(sessionId)?.forEach((timer) => window.clearTimeout(timer));
+          shellTimers.delete(sessionId);
+          state.sessions = state.sessions.filter((item) => item.id !== sessionId);
+          return null;
+        }
+        case "session_rename": {
+          const session = state.sessions.find((item) => item.id === (a.sessionId as unknown as string));
+          if (session) session.title = a.title as unknown as string;
+          return session;
+        }
+        case "exec_command": {
+          const command = a.command as unknown as string;
+          return {
+            stdout: fakeOutput(command),
+            stderr: "",
+            exitCode: 0,
+            elapsedMs: 128,
+            timedOut: false,
+            truncated: false,
+          };
+        }
+        case "sftp_list":
+          return [
+            { name: "var", path: "/var", isDir: true, size: 4096, modified: 0, permissions: 493 },
+            { name: "etc", path: "/etc", isDir: true, size: 4096, modified: 0, permissions: 493 },
+            { name: "app", path: "/app", isDir: true, size: 4096, modified: 0, permissions: 493 },
+            { name: "README.md", path: "/README.md", isDir: false, size: 2048, modified: 0, permissions: 420 },
+          ];
+        case "tunnel_list":
+          return [];
+        case "history_list":
+          return state.history;
+        case "history_push": {
+          const command = (a.command as unknown as string).trim();
+          if (command && state.history[0]?.command !== command) {
+            state.history.unshift({
+              id: `hist-${Date.now()}`,
+              command,
+              hostId: (a.hostId as unknown as string) ?? "",
+              hostName: (a.hostName as unknown as string) ?? "",
+              source: (a.source as unknown as string) ?? "exec",
+              exitCode: (a.exitCode as unknown as number) ?? null,
+              at: Date.now(),
+            });
+          }
+          save();
+          return state.history;
+        }
+        case "history_remove":
+          state.history = state.history.filter((item) => item.id !== (a.id as unknown as string));
+          save();
+          return state.history;
+        case "history_clear":
+          state.history = [];
+          save();
+          return null;
+        case "snippet_list":
+          return state.snippets;
+        case "snippet_save": {
+          const snippet = a.snippet as unknown as Snippet;
+          if (!snippet.id) {
+            snippet.id = `sn-${Date.now()}`;
+            snippet.createdAt = Date.now();
+            state.snippets.push(snippet);
+          } else {
+            state.snippets = state.snippets.map((item) => (item.id === snippet.id ? { ...item, ...snippet } : item));
+          }
+          save();
+          return snippet;
+        }
+        case "snippet_delete":
+          state.snippets = state.snippets.filter((item) => item.id !== (a.id as unknown as string));
+          save();
+          return state.snippets;
+        case "snippet_touch": {
+          state.snippets = state.snippets.map((item) =>
+            item.id === (a.id as unknown as string)
+              ? { ...item, uses: item.uses + 1, lastUsedAt: Date.now() }
+              : item,
+          );
+          save();
+          return state.snippets;
+        }
+        case "mcp_status":
+          return { enabled: false, port: 39217, token: "dev-token", url: "http://127.0.0.1:39217/mcp" };
+        case "mcp_config":
+          return "（浏览器预览不提供 MCP 配置）";
+        case "mcp_start":
+        case "mcp_stop":
+        case "mcp_confirm":
+        case "tunnel_start":
+        case "tunnel_stop":
+        case "sftp_close":
+        case "sftp_write":
+        case "sftp_mkdir":
+        case "sftp_remove":
+          return null;
+        default:
+          return null;
+      }
+    },
+  };
+
+  (window as unknown as { __TAURI_INTERNALS__: TauriInternals }).__TAURI_INTERNALS__ = internals;
+}
+
+function prompt(host?: { username?: string; host?: string; name?: string }): string {
+  const user = host?.username ?? "deploy";
+  const name = (host?.host ?? "localhost").split(".")[0];
+  return `\x1b[32m${user}@${name}\x1b[0m:\x1b[34m~\x1b[0m$ `;
+}
+
+function fakeOutput(command: string): string {
+  if (!command) return "";
+  if (command.startsWith("df")) {
+    return [
+      "Filesystem      Size  Used Avail Use% Mounted on",
+      "/dev/nvme0n1p2  196G   74G  112G  40% /",
+      "tmpfs           7.8G   12M  7.8G   1% /dev/shm",
+    ].join("\r\n");
+  }
+  if (command.startsWith("ls")) return "app  dist  docs  node_modules  package.json  src";
+  if (command.includes("systemctl")) {
+    return "● nginx.service - A high performance web server\r\n     Loaded: loaded (/lib/systemd/system/nginx.service)\r\n     Active: active (running) since Tue 2026-10-21 09:02:11 CST";
+  }
+  if (command.startsWith("ps")) {
+    return "USER  PID %CPU %MEM COMMAND\r\nroot  812 12.4  3.1 nginx: worker process\r\ndeploy 4417 4.2 0.6 node server.js";
+  }
+  if (command.startsWith("docker")) return "web-api\tUp 3 hours\r\nredis\tUp 3 hours";
+  if (command.startsWith("tail")) return "2026/10/21 09:12:44 [error] 812#812: upstream timed out (110: Connection timed out)";
+  return `mock: '${command}' 已执行（浏览器预览不连接真实主机）`;
+}

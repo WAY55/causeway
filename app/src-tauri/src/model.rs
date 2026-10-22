@@ -147,14 +147,85 @@ pub struct SftpEntry {
     pub permissions: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
+    /// 会话 id：每次打开终端都新建一个，同一主机可并存多个会话
     pub id: String,
     pub host_id: String,
     pub host_name: String,
+    /// 展示用地址 user@host:port
+    pub address: String,
+    /// 会话标题，可由用户重命名
+    pub title: String,
+    /// shell | session
     pub kind: String,
+    /// connecting | open | closed
+    pub status: String,
     pub since: String,
+    /// 结束原因等补充信息
+    #[serde(default)]
+    pub message: String,
+}
+
+impl SessionInfo {
+    pub fn new(
+        id: String,
+        host: &Host,
+        title: String,
+        kind: &str,
+        status: &str,
+    ) -> Self {
+        SessionInfo {
+            id,
+            host_id: host.id.clone(),
+            host_name: host.name.clone(),
+            address: format!("{}@{}:{}", host.username, host.host, host.port),
+            title,
+            kind: kind.to_string(),
+            status: status.to_string(),
+            since: chrono::Local::now().to_rfc3339(),
+            message: String::new(),
+        }
+    }
+}
+
+/// 历史命令条目。at 为 Unix 毫秒时间戳，前端可直接喂给 Date。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    #[serde(default)]
+    pub id: String,
+    pub command: String,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub host_name: String,
+    /// terminal | exec | snippet
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub at: i64,
+}
+
+/// 常用命令（收藏的片段）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snippet {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub uses: u64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_used_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]

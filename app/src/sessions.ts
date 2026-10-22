@@ -60,13 +60,14 @@ function newId(): string {
 class LineTracker {
   private buffer = "";
 
-  feed(data: string): string | null {
-    let committed: string | null = null;
+  /** 返回本次写入里所有执行过的行：一次 data 里可能含多条命令（粘贴/宏） */
+  feed(data: string): string[] {
+    const committed: string[] = [];
     for (const ch of Array.from(data)) {
       const code = ch.codePointAt(0) ?? 0;
       if (ch === "\r") {
         const line = this.buffer.trim();
-        committed = line.length ? line : null;
+        if (line.length) committed.push(line);
         this.buffer = "";
       } else if (ch === "\n" || ch === "\x1b") {
         // 换行与转义序列（方向键等）不进入缓冲：
@@ -383,16 +384,18 @@ export class Sessions {
       void api
         .shellWrite(id, bytesToBase64(new TextEncoder().encode(data)))
         .catch(() => undefined);
-      const line = entry.tracker.feed(data);
-      if (!line || !getPrefs().captureTerminalHistory) return;
+      const lines = entry.tracker.feed(data);
+      if (!lines.length || !getPrefs().captureTerminalHistory) return;
       const record = this.records.get(id);
       if (!record || record.status === "closed") return;
-      void pushHistory({
-        command: line,
-        hostId: record.hostId,
-        hostName: record.hostName,
-        source: "terminal",
-      });
+      for (const line of lines) {
+        void pushHistory({
+          command: line,
+          hostId: record.hostId,
+          hostName: record.hostName,
+          source: "terminal",
+        });
+      }
     });
 
     term.onResize(({ cols, rows }) => {

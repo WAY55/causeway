@@ -447,26 +447,9 @@ export class Layout {
       mounted.wrap.hidden = false;
       this.syncChevron(mounted, false);
 
-      const pref = prefs.panes[key];
-      let rect = pref.rect;
-      if (!rect) {
-        // 迁移过来的旧状态没有矩形：给一个居中默认位并写回，避免每次重算
-        const hostRect = this.host.getBoundingClientRect();
-        rect = this.clampFloatRect({
-          x: Math.round(hostRect.width / 2 - FLOAT_DEFAULT.w / 2 + 40),
-          y: Math.round(hostRect.height / 2 - FLOAT_DEFAULT.h / 2),
-          w: FLOAT_DEFAULT.w,
-          h: FLOAT_DEFAULT.h,
-        });
-        setFloatRect(key, rect);
-      } else {
-        // 窗口变小后把跑到视口外的浮动窗格拉回来
-        const clamped = this.clampFloatRect(rect);
-        if (clamped.x !== rect.x || clamped.y !== rect.y || clamped.w !== rect.w || clamped.h !== rect.h) {
-          rect = clamped;
-          setFloatRect(key, rect);
-        }
-      }
+      // render 只读状态：越界/缺失的矩形由 clampFloats() 在状态层修正。
+      // 这里若顺手 setFloatRect 会 emit 回来，形成 render → emit → render 的自递归
+      const rect = this.clampFloatRect(prefs.panes[key].rect ?? this.defaultFloatRect());
       mounted.wrap.style.left = `${rect.x}px`;
       mounted.wrap.style.top = `${rect.y}px`;
       mounted.wrap.style.width = `${rect.w}px`;
@@ -1230,6 +1213,45 @@ export class Layout {
   }
 
   /* -------------------------------------------------- 浮动窗格 */
+
+  /** 浮动窗格的默认落点：窗口正中偏右下一点，避开居中弹窗的位置 */
+  private defaultFloatRect(): FloatRect {
+    const hostRect = this.host.getBoundingClientRect();
+    return {
+      x: Math.round(hostRect.width / 2 - FLOAT_DEFAULT.w / 2 + 40),
+      y: Math.round(hostRect.height / 2 - FLOAT_DEFAULT.h / 2),
+      w: FLOAT_DEFAULT.w,
+      h: FLOAT_DEFAULT.h,
+    };
+  }
+
+  /**
+   * 修正浮动窗格矩形：缺失的补默认位，跑到视口外的拉回来。
+   *
+   * 单独成一个方法（而不是塞进 render）有两个原因：
+   *   1. render 只读状态，写状态+emit 放在这里，避免自递归；
+   *   2. 「窗口变小把窗格拉回来」这件事只在启动和 resize 时发生一次，
+   *      不必每帧渲染都算。
+   */
+  clampFloats(): void {
+    const state = getPrefs();
+    for (const key of visiblePanesIn("float", state)) {
+      const rect = state.panes[key].rect;
+      if (!rect) {
+        setFloatRect(key, this.clampFloatRect(this.defaultFloatRect()));
+        continue;
+      }
+      const clamped = this.clampFloatRect(rect);
+      if (
+        clamped.x !== rect.x ||
+        clamped.y !== rect.y ||
+        clamped.w !== rect.w ||
+        clamped.h !== rect.h
+      ) {
+        setFloatRect(key, clamped);
+      }
+    }
+  }
 
   private clampFloatRect(rect: FloatRect): FloatRect {
     const hostRect = this.host.getBoundingClientRect();

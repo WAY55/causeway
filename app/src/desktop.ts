@@ -12,8 +12,8 @@
 const NATIVE_MENU_SELECTOR = [
   "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset]):not([type=range])",
   "textarea",
-  "[contenteditable='']",
-  "[contenteditable='true']",
+  // 用「有 contenteditable 且不为 false」覆盖，plaintext-only 这类取值也要放行
+  "[contenteditable]:not([contenteditable='false'])",
   ".xterm",
   "[data-native-menu]",
 ].join(",");

@@ -12,7 +12,7 @@
  */
 
 import type { AppContext } from "../context";
-import { relativeTime, escapeHtml, icon, toast } from "../ui";
+import { relativeTime, escapeHtml, icon } from "../ui";
 import { getHistory } from "../stores/history";
 import { getSnippets, touchSnippet } from "../stores/snippets";
 
@@ -284,11 +284,10 @@ function collectItems(ctx: AppContext): PaletteItem[] {
   return items;
 }
 
-/** 把命令填进当前终端（不回车）；没有会话时由 sessions.send 给出提示 */
+/** 把命令填进当前终端（不回车）；没有会话时的提示由 sessions.send 负责 */
 function fillTerminal(ctx: AppContext, command: string): boolean {
   const ok = ctx.sessions.send(command);
   if (ok) ctx.sessions.focusActive();
-  else toast("先打开一个会话，再填入命令");
   return ok;
 }
 
@@ -299,14 +298,15 @@ function highlight(text: string, words: string[]): string {
   if (!words.length) return escapeHtml(text);
   const lower = text.toLowerCase();
   const ranges: Array<[number, number]> = [];
-  for (const word of words) {
+  // 上限只是防御极端长文本，超过就停止高亮（关键字本身很短，正常远达不到）
+  outer: for (const word of words) {
     let from = 0;
     while (from <= lower.length) {
       const at = lower.indexOf(word, from);
       if (at < 0) break;
       ranges.push([at, at + word.length]);
       from = at + Math.max(1, word.length);
-      if (ranges.length > 64) break;
+      if (ranges.length >= 256) break outer;
     }
   }
   if (!ranges.length) return escapeHtml(text);

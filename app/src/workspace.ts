@@ -683,8 +683,11 @@ export class Workspace {
             void this.closePane(tab.key, sessionId);
           });
         }
-        // 顺序可能变了（主屏/副屏对调），按数组顺序重排
-        view.appendChild(slot);
+        // 顺序可能变了（主屏/副屏对调）：只在位置真的不对时才搬动，
+        // 无条件 appendChild 会每次渲染都重排 DOM，进而触发 xterm 重新测量
+        if (view.children[index] !== slot) {
+          view.insertBefore(slot, view.children[index] ?? null);
+        }
 
         const el = this.sessions.termElement(sessionId);
         if (el && el.parentElement !== slot) slot.appendChild(el);

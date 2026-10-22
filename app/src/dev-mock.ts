@@ -30,6 +30,13 @@ function toBase64(text: string): string {
   return btoa(binary);
 }
 
+/** toBase64 的逆运算：先还原字节再按 UTF-8 解码，否则中文输入会双重编码 */
+function fromBase64(data: string): string {
+  const binary = atob(data);
+  const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
 function emit(event: string, payload: unknown): void {
   const ids = listeners.get(event);
   if (!ids) return;
@@ -328,7 +335,7 @@ export function installMockBackend(): void {
         }
         case "shell_write": {
           const sessionId = a.sessionId as unknown as string;
-          const text = atob(a.data as unknown as string);
+          const text = fromBase64(a.data as unknown as string);
           const session = state.sessions.find((item) => item.id === sessionId);
           if (!session) return null;
           const host = state.hosts.find((h) => h.id === session.hostId);

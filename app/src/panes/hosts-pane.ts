@@ -13,7 +13,7 @@ import type { Host } from "../api";
 import type { AppContext } from "../context";
 import type { PaneInstance } from "../layout";
 import { onBus } from "../bus";
-import { escapeHtml, icon, popover } from "../ui";
+import { closePopover, escapeHtml, icon, popover } from "../ui";
 
 function initials(name: string): string {
   return (name.trim()[0] ?? "?").toUpperCase();
@@ -92,7 +92,7 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
             .map((host) => {
               const open = online.get(host.id) ?? 0;
               return `
-            <div class="host-row" data-host="${escapeHtml(host.id)}" title="单击新建会话 · 双击也可">
+            <div class="host-row" data-host="${escapeHtml(host.id)}" title="单击新建会话">
               <span class="avatar">${escapeHtml(initials(host.name))}</span>
               <div class="row-main">
                 <div class="row-title">${escapeHtml(host.name)}</div>
@@ -159,12 +159,8 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
     void ctx.openSession(host);
   });
 
-  listEl.addEventListener("dblclick", (event) => {
-    const hostRow = (event.target as HTMLElement).closest<HTMLElement>("[data-host]");
-    if (!hostRow) return;
-    const host = hostById(hostRow.dataset.host as string);
-    if (host) void ctx.openSession(host);
-  });
+  // 这里不要再加 dblclick：单击已经开会话，而双击会派发 click → click → dblclick，
+  // 一次双击就是三条 SSH 连接（openSession 不做去重）
 
   function openToolMenu(host: Host, anchor: HTMLElement): void {
     const menu = document.createElement("div");
@@ -188,7 +184,7 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
         } else {
           ctx.openTool(host.id, tool as "command" | "sftp" | "tunnels");
         }
-        document.querySelector<HTMLElement>(".popover-layer")?.remove();
+        closePopover();
       });
     });
   }

@@ -16,6 +16,8 @@ app/node_modules/
 app/dist/
 app/src-tauri/target/
 app/src-tauri/gen/
+# vite 运行期临时文件（含本机绝对路径）
+app/vite.config.ts.timestamp-*.mjs
 
 # 含本机 MCP 令牌，勿提交
 opencode.json

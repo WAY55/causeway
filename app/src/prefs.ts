@@ -63,7 +63,6 @@ export interface PanePref {
 }
 
 export interface UiPrefs {
-  version: number;
   theme: ThemeChoice;
   panes: Record<PaneKey, PanePref>;
   docks: Record<Area, number>;
@@ -73,8 +72,6 @@ export interface UiPrefs {
   termFontSize: number;
   /** 底部停靠区当前显示的标签 */
   bottomTab: PaneKey | null;
-  /** 上次套用的布局预设 id，自定义时为 custom */
-  preset: string;
 }
 
 export const LAYOUT_PRESETS: Array<{
@@ -127,7 +124,6 @@ export const LAYOUT_PRESETS: Array<{
 
 export function defaultPrefs(): UiPrefs {
   return {
-    version: 3,
     // 默认跟随系统深浅色，首次启动不会突然亮/暗一下
     theme: "auto",
     panes: {
@@ -139,7 +135,6 @@ export function defaultPrefs(): UiPrefs {
     captureTerminalHistory: true,
     termFontSize: TERM_FONT_DEFAULT,
     bottomTab: "history",
-    preset: "classic",
   };
 }
 
@@ -176,7 +171,13 @@ function clampRect(value: unknown): FloatRect | undefined {
   return { x, y, w: Math.max(FLOAT_MIN.w, w), h: Math.max(FLOAT_MIN.h, h) };
 }
 
-/** 把磁盘上的任意 JSON 收敛成合法状态：字段缺失/非法都回落到默认值。 */
+/**
+ * 把磁盘上的任意 JSON 收敛成合法状态：字段缺失/非法都回落到默认值。
+ *
+ * 迁移策略是「按字段存在性嗅探」而不是版本号分支——见下面 v1 的 `sessions` → `hosts`。
+ * 之所以不维护 version：这份配置只做纯增量演进，旧字段能直接映射，加版本号反而
+ * 需要一个永远只写不读的字段（历史上就残留过一个 `version`，已删除）。
+ */
 export function normalizePrefs(raw: unknown): UiPrefs {
   const base = defaultPrefs();
   if (!raw || typeof raw !== "object") return base;
@@ -191,7 +192,6 @@ export function normalizePrefs(raw: unknown): UiPrefs {
   }
   // 老配置没有这个字段：回落默认字号即可，不做版本迁移
   base.termFontSize = clampFontSize(source.termFontSize);
-  if (typeof source.preset === "string") base.preset = source.preset;
 
   // v1 的左侧窗格叫 sessions（会话 + 主机两段）；v2 起改为 hosts。
   // 把旧字段的显隐/停靠位继承过来，用户升级后布局不会跳回默认。
@@ -249,16 +249,19 @@ function emit(): void {
   for (const listener of listeners) listener(prefs);
 }
 
-/** 某个停靠区里的全部窗格（含隐藏），按 order 排序 */
-export function panesIn(dock: Dock): PaneKey[] {
-  return PANE_KEYS.filter((key) => prefs.panes[key].dock === dock).sort(
-    (a, b) => prefs.panes[a].order - prefs.panes[b].order,
+/**
+ * 某个停靠区里的全部窗格（含隐藏），按 order 排序。
+ * state 显式传入：构造 draft 期间必须传 draft，否则读到的是还没替换的旧值。
+ */
+export function panesIn(dock: Dock, state: UiPrefs = prefs): PaneKey[] {
+  return PANE_KEYS.filter((key) => state.panes[key].dock === dock).sort(
+    (a, b) => state.panes[a].order - state.panes[b].order,
   );
 }
 
 /** 某个停靠区里可见的窗格，按 order 排序 */
-export function visiblePanesIn(dock: Dock): PaneKey[] {
-  return panesIn(dock).filter((key) => prefs.panes[key].visible);
+export function visiblePanesIn(dock: Dock, state: UiPrefs = prefs): PaneKey[] {
+  return panesIn(dock, state).filter((key) => state.panes[key].visible);
 }
 
 /** 把一个停靠区的 order 收敛成连续的 0..n-1（在 draft 上原地操作） */
@@ -335,7 +338,6 @@ export function setTermFontSize(size: number): number {
 export function setPane(key: PaneKey, patch: Partial<PanePref>): void {
   prefs = {
     ...prefs,
-    preset: "custom",
     panes: { ...prefs.panes, [key]: { ...prefs.panes[key], ...patch } },
   };
   commit();
@@ -347,7 +349,6 @@ export function togglePane(key: PaneKey): boolean {
   const next = !pane.visible;
   const draft: UiPrefs = {
     ...prefs,
-    preset: "custom",
     panes: { ...prefs.panes, [key]: { ...pane, visible: next } },
   };
 
@@ -409,7 +410,7 @@ export function setPaneHeight(key: PaneKey, height: number, persistNow = false):
  */
 export function movePane(key: PaneKey, dock: Dock, insertAt: number | null, rect?: FloatRect): void {
   const pane = prefs.panes[key];
-  const draft: UiPrefs = { ...prefs, preset: "custom" };
+  const draft: UiPrefs = { ...prefs };
   draft.panes = { ...draft.panes, [key]: { ...pane, dock, visible: true } };
 
   const others = panesIn(dock).filter((k) => k !== key);
@@ -471,7 +472,7 @@ export function setDockSize(dock: Area, size: number, persistNow = false): void 
 export function applyPreset(id: string): void {
   const preset = LAYOUT_PRESETS.find((p) => p.id === id);
   if (!preset) return;
-  const draft: UiPrefs = { ...prefs, preset: preset.id };
+  const draft: UiPrefs = { ...prefs };
   draft.panes = { ...draft.panes };
   for (const key of PANE_KEYS) {
     // 预设是「回到标准排布」，同时清掉自定义的窗格高度比例
@@ -479,21 +480,21 @@ export function applyPreset(id: string): void {
   }
   for (const area of AREAS) normalizeOrdersIn(area, draft);
 
-  const bottomVisible = visiblePanesIn("bottom");
+  const bottomVisible = visiblePanesIn("bottom", draft);
   draft.bottomTab = bottomVisible[0] ?? null;
   prefs = draft;
   commit();
 }
 
 export function toggleAllPanes(hide: boolean): void {
-  const draft: UiPrefs = { ...prefs, preset: "custom" };
+  const draft: UiPrefs = { ...prefs };
   draft.panes = { ...draft.panes };
   for (const key of PANE_KEYS) {
     draft.panes[key] = { ...draft.panes[key], visible: !hide };
   }
   if (!hide) {
     for (const area of AREAS) applyAccordion(area, draft);
-    draft.bottomTab = visiblePanesIn("bottom")[0] ?? null;
+    draft.bottomTab = visiblePanesIn("bottom", draft)[0] ?? null;
   }
   prefs = draft;
   commit();

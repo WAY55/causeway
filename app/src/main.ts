@@ -663,7 +663,11 @@ onBus("theme", () => {
   syncThemeUi();
 });
 
-window.addEventListener("resize", () => workspace.refitActive());
+window.addEventListener("resize", () => {
+  workspace.refitActive();
+  // 窗口变小后浮动窗格可能跑到视口外，拉回来（render 本身不再改状态）
+  layout.clampFloats();
+});
 
 window.addEventListener(
   "keydown",
@@ -690,6 +694,12 @@ window.addEventListener(
     if (isPaletteOpen()) return;
 
     const key = event.key.toLowerCase();
+
+    // 终端里 Ctrl+K / Ctrl+F 是 readline 的 kill-line / forward-char，都是高频编辑键。
+    // 焦点在终端内时让给远端（否则 xterm 的 keydown 监听根本收不到事件，远端拿不到 \x0b / \x06）；
+    // 命令面板在终端外的场景仍走 Ctrl+K，顶栏菜单里也留了入口。
+    const inTerminal = event.target instanceof Element && event.target.closest(".xterm") !== null;
+    if (inTerminal && !event.shiftKey && (key === "k" || key === "f")) return;
 
     // Ctrl+K 命令面板（不带 Shift，Ctrl+Shift+K 仍是「常用命令」窗格）
     if (key === "k" && !event.shiftKey) {
@@ -778,6 +788,7 @@ async function boot(): Promise<void> {
   }
 
   await sessions.init();
+  layout.clampFloats();
   layout.render();
   syncStatus();
 

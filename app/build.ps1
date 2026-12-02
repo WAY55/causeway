@@ -1,4 +1,4 @@
-# Causeway Tauri 构建脚本（Windows / MSYS2 GNU 工具链）
+﻿# Causeway Tauri 构建脚本（Windows / MSYS2 GNU 工具链）
 #
 # 本机约束：账户不在 Administrators 组，无法安装 MSVC 生成工具，
 # 因此使用 rustup 的 x86_64-pc-windows-gnu 目标 + MSYS2 的 mingw64 工具链，
@@ -53,7 +53,8 @@ try {
     }
 
     if ($Dev) {
-        npm run dev &
+        # vite 由 tauri.conf.json 的 beforeDevCommand 拉起，这里不要再自己启一遍；
+        # 另外 PowerShell 5.1 没有 `&` 后台运算符，写成 `npm run dev &` 会直接语法报错。
         npx tauri dev
         return
     }

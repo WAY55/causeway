@@ -60,6 +60,8 @@ interface MockHost {
   tags: string[];
   note: string;
   connectTimeoutMs: number;
+  permission: { mode: "inherit" | "custom"; level: "askAll" | "askBlacklist" | "allowAll" };
+  rememberCredentials: boolean;
   hasPassword: boolean;
 }
 
@@ -70,12 +72,41 @@ interface MockState {
   snippets: Snippet[];
   ui: unknown;
   settings: {
-    writePolicy: "confirm" | "allow" | "deny";
+    permissions: {
+      global: "askAll" | "askBlacklist" | "allowAll";
+      groups: Record<string, { mode: "inherit" | "custom"; level: "askAll" | "askBlacklist" | "allowAll" }>;
+      blacklist: string[];
+    };
     execTimeoutMs: number;
     connectTimeoutMs: number;
-    mcp: { enabled: boolean; port: number; token: string };
+    mcp: { enabled: boolean; autoStart: boolean; port: number; token: string };
+    lock: {
+      enabled: boolean;
+      idleMinutes: number;
+      shortcut: string;
+    };
   };
 }
+
+/** 浏览器预览里的「出厂黑名单」，只用于演示「恢复默认」 */
+const DEFAULT_BLACKLIST = [
+  "rm",
+  "dd",
+  "mkfs",
+  "shutdown",
+  "reboot",
+  "systemctl",
+  "chmod",
+  "chown",
+  "mv",
+  "iptables",
+  "userdel",
+  "crontab",
+  "docker",
+  "kubectl",
+  "mysql",
+  "psql",
+];
 
 function seed(): MockState {
   const hosts: MockHost[] = [
@@ -91,6 +122,8 @@ function seed(): MockState {
       tags: ["nginx"],
       note: "",
       connectTimeoutMs: 15000,
+      permission: { mode: "inherit", level: "askAll" },
+      rememberCredentials: true,
       hasPassword: true,
     },
     {
@@ -105,6 +138,8 @@ function seed(): MockState {
       tags: ["db"],
       note: "",
       connectTimeoutMs: 15000,
+      permission: { mode: "custom", level: "askAll" },
+      rememberCredentials: true,
       hasPassword: false,
     },
     {
@@ -119,7 +154,10 @@ function seed(): MockState {
       tags: [],
       note: "",
       connectTimeoutMs: 15000,
-      hasPassword: true,
+      permission: { mode: "inherit", level: "askAll" },
+      // 演示「不记住口令」：每次连接都会弹窗要口令
+      rememberCredentials: false,
+      hasPassword: false,
     },
     {
       id: "h-edge",
@@ -133,6 +171,8 @@ function seed(): MockState {
       tags: ["bastion"],
       note: "",
       connectTimeoutMs: 15000,
+      permission: { mode: "custom", level: "askBlacklist" },
+      rememberCredentials: true,
       hasPassword: false,
     },
   ];
@@ -192,10 +232,18 @@ function seed(): MockState {
     snippets,
     ui: null,
     settings: {
-      writePolicy: "confirm",
+      permissions: {
+        global: "askAll",
+        groups: {
+          测试: { mode: "custom", level: "allowAll" },
+        },
+        blacklist: [...DEFAULT_BLACKLIST],
+      },
       execTimeoutMs: 60000,
       connectTimeoutMs: 15000,
-      mcp: { enabled: false, port: 39217, token: "dev-token" },
+      mcp: { enabled: false, autoStart: true, port: 39217, token: "dev-token" },
+      // 软件锁出厂关闭，与真实后端一致
+      lock: { enabled: false, idleMinutes: 15, shortcut: "Ctrl+Alt+L" },
     },
   };
 }
@@ -206,7 +254,13 @@ function load(): MockState {
     const raw = localStorage.getItem(STORAGE);
     if (!raw) return base;
     const saved = JSON.parse(raw) as Partial<MockState>;
-    return { ...base, ...saved, sessions: [] };
+    // 旧版 localStorage 里没有 permission / rememberCredentials 字段，补默认值
+    const hosts = (saved.hosts ?? base.hosts).map((host) => ({
+      ...host,
+      permission: host.permission ?? { mode: "inherit" as const, level: "askAll" as const },
+      rememberCredentials: host.rememberCredentials ?? true,
+    }));
+    return { ...base, ...saved, hosts, sessions: [] };
   } catch {
     return base;
   }
@@ -228,6 +282,31 @@ export function installMockBackend(): void {
   const shellTimers = new Map<string, number[]>();
   /** 每个会话的当前输入行：mock 也要像真 shell 那样等回车才执行 */
   const lineBuffers = new Map<string, string>();
+
+  /**
+   * 软件锁的假实现：口令只留在内存（刷新即失效），
+   * 够用来核对锁屏、错误提示与状态栏；真实校验在 Rust 侧。
+   */
+  let lockPassword = "";
+  let lockLocked = false;
+  let lockFailures = 0;
+  const lockPayload = () => ({
+    enabled: state.settings.lock.enabled,
+    locked: lockLocked,
+    hasPassword: lockPassword.length > 0,
+    idleMinutes: state.settings.lock.idleMinutes,
+    shortcut: state.settings.lock.shortcut,
+    failures: lockFailures,
+    cooldownSecs: 0,
+  });
+
+  /** 开机自启在浏览器里没有系统登录项可写，只留一份内存态好核对开关样式 */
+  let startupEnabled = false;
+  const startupPayload = () => ({
+    enabled: startupEnabled,
+    supported: true,
+    target: startupEnabled ? "（浏览器预览：不会真的登记）" : "",
+  });
 
   const internals: TauriInternals = {
     transformCallback(callback, once) {
@@ -273,13 +352,19 @@ export function installMockBackend(): void {
           return state.hosts;
         case "save_host": {
           const host = a.host as unknown as MockHost;
+          const password = (a.password as unknown as string) ?? "";
           const index = state.hosts.findIndex((item) => item.id === host.id);
           if (!host.id) host.id = `h-${Date.now()}`;
+          // 与后端一致：只有勾了「记住」才留下 hasPassword 标记
+          if (password) host.hasPassword = Boolean(host.rememberCredentials);
+          else if (!host.rememberCredentials) host.hasPassword = false;
           if (index >= 0) state.hosts[index] = host;
           else state.hosts.push(host);
           save();
           return host;
         }
+        case "unlock_host":
+          return null;
         case "delete_host": {
           state.hosts = state.hosts.filter((item) => item.id !== (a.hostId as unknown as string));
           save();
@@ -292,12 +377,62 @@ export function installMockBackend(): void {
         case "save_settings":
           state.settings = a.settings as unknown as MockState["settings"];
           return state.settings;
+        case "lock_state":
+          return lockPayload();
+        case "lock_set_password": {
+          const current = (a.current as unknown as string) ?? null;
+          const next = a.next as unknown as string;
+          if (lockPassword && current !== lockPassword) throw "当前密码不正确";
+          if (!next || next.trim().length < 4) throw "解锁密码至少 4 位";
+          lockPassword = next;
+          lockFailures = 0;
+          return lockPayload();
+        }
+        case "lock_set_enabled": {
+          const enabled = Boolean(a.enabled);
+          const password = (a.password as unknown as string) ?? "";
+          if (enabled && !lockPassword) throw "请先设置解锁密码";
+          if (!enabled && lockPassword && password !== lockPassword) {
+            throw "密码错误，还可尝试 4 次";
+          }
+          state.settings.lock.enabled = enabled;
+          if (!enabled) {
+            lockLocked = false;
+            lockFailures = 0;
+          }
+          return lockPayload();
+        }
+        case "lock_set_idle":
+          state.settings.lock.idleMinutes = Math.max(0, Number(a.minutes) || 0);
+          return lockPayload();
+        case "lock_set_shortcut":
+          state.settings.lock.shortcut = String(a.shortcut ?? "");
+          return lockPayload();
+        case "lock_now":
+          if (!state.settings.lock.enabled) throw "软件锁未启用";
+          lockLocked = true;
+          return lockPayload();
+        case "lock_unlock": {
+          const password = a.password as unknown as string;
+          if (!lockPassword || password !== lockPassword) {
+            lockFailures += 1;
+            throw `密码错误，还可尝试 ${Math.max(0, 5 - lockFailures)} 次`;
+          }
+          lockLocked = false;
+          lockFailures = 0;
+          return lockPayload();
+        }
+        case "startup_state":
+          return startupPayload();
+        case "startup_set":
+          startupEnabled = Boolean(a.enabled);
+          return startupPayload();
         case "app_info":
           return {
             version: "dev",
             dataDir: "（浏览器预览：内存态）",
             logPath: "（浏览器预览：内存态）",
-            writePolicy: state.settings.writePolicy,
+            permission: state.settings.permissions.global,
           };
         case "session_list":
           return state.sessions;
@@ -313,6 +448,7 @@ export function installMockBackend(): void {
             kind: "shell",
             status: "connecting",
             since: new Date().toISOString(),
+            term: "xterm-256color",
             message: "",
           };
           state.sessions.push(info);
@@ -458,11 +594,35 @@ export function installMockBackend(): void {
           save();
           return state.snippets;
         }
+        case "permission_defaults":
+          return [...DEFAULT_BLACKLIST];
         case "mcp_status":
-          return { enabled: false, port: 39217, token: "dev-token", url: "http://127.0.0.1:39217/mcp" };
+          return {
+            enabled: false,
+            autoStart: state.settings.mcp.autoStart,
+            port: state.settings.mcp.port,
+            token: state.settings.mcp.token,
+            url: `http://127.0.0.1:${state.settings.mcp.port}/mcp`,
+          };
+        case "mcp_set_autostart":
+          state.settings.mcp.autoStart = Boolean(a.enabled);
+          return {
+            enabled: false,
+            autoStart: state.settings.mcp.autoStart,
+            port: state.settings.mcp.port,
+            token: state.settings.mcp.token,
+            url: `http://127.0.0.1:${state.settings.mcp.port}/mcp`,
+          };
         case "mcp_config":
           return "（浏览器预览不提供 MCP 配置）";
         case "mcp_start":
+          return {
+            enabled: true,
+            autoStart: state.settings.mcp.autoStart,
+            port: state.settings.mcp.port,
+            token: state.settings.mcp.token,
+            url: `http://127.0.0.1:${state.settings.mcp.port}/mcp`,
+          };
         case "mcp_stop":
         case "mcp_confirm":
         case "tunnel_start":

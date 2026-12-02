@@ -4,7 +4,7 @@ type Handler = () => void;
 
 const handlers = new Map<string, Set<Handler>>();
 
-export type BusEvent = "hosts" | "theme";
+export type BusEvent = "hosts" | "theme" | "lock";
 
 export function onBus(event: BusEvent, handler: Handler): () => void {
   let set = handlers.get(event);

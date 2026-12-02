@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "causeway"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -540,6 +540,7 @@ dependencies = [
  "dirs 5.0.1",
  "hex",
  "keyring",
+ "libssh2-sys",
  "rand",
  "serde",
  "serde_json",
@@ -550,6 +551,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

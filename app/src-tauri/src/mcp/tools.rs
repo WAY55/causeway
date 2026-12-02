@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use crate::mcp::confirm::gate;
 use crate::model::{AuthKind, Host, SessionInfo};
+use crate::perm::{PermissionLevel, PermissionRule, Risk};
 use crate::ssh::conn::Target;
 use crate::ssh::svc::{self, SftpOp};
 use crate::state::AppState;
@@ -38,6 +39,37 @@ where
         .map_err(|e| e.to_string())?
 }
 
+/// 解析某台主机的生效权限：主机单独配置 → 所属分组单独配置 → 全局
+fn perm_for_host(state: &Arc<AppState>, host_id: &str) -> PermissionLevel {
+    let (group, rule) = {
+        let hosts = state.hosts.lock().unwrap();
+        match hosts.iter().find(|h| h.id == host_id) {
+            Some(host) => (host.group.clone(), host.permission),
+            None => (String::new(), PermissionRule::default()),
+        }
+    };
+    let permissions = state.settings.lock().unwrap().permissions.clone();
+    permissions.resolve(&group, &rule)
+}
+
+/// 只按分组解析（新增主机时主机级还是「继承」）
+fn perm_for_group(state: &Arc<AppState>, group: &str) -> PermissionLevel {
+    let permissions = state.settings.lock().unwrap().permissions.clone();
+    permissions.resolve_group(group)
+}
+
+/// 隧道本身不记权限，回到它所属的主机
+fn perm_for_tunnel(state: &Arc<AppState>, tunnel_id: &str) -> PermissionLevel {
+    let host_id = state
+        .tunnels
+        .lock()
+        .unwrap()
+        .get(tunnel_id)
+        .map(|(info, _)| info.host_id.clone())
+        .unwrap_or_default();
+    perm_for_host(state, &host_id)
+}
+
 pub fn target_for(state: &Arc<AppState>, host_id: &str) -> Result<Target, String> {
     let host = {
         let hosts = state.hosts.lock().unwrap();
@@ -47,8 +79,15 @@ pub fn target_for(state: &Arc<AppState>, host_id: &str) -> Result<Target, String
             .cloned()
             .ok_or_else(|| format!("未找到主机 {host_id}"))?
     };
-    let password = if host.has_password {
-        secret::get(&host.id).ok().flatten()
+    // 口令来源：密钥环优先（勾了「记住」才有），否则用本次运行里临时输入的口令。
+    // 「不记住」的主机没有密钥环条目，缺了内存态就只能报错让用户先连一次。
+    let password = if host.auth == AuthKind::Password {
+        let stored = if host.has_password {
+            secret::get(&host.id).ok().flatten()
+        } else {
+            None
+        };
+        stored.or_else(|| state.unlocked.lock().unwrap().get(&host.id).cloned())
     } else {
         None
     };
@@ -167,6 +206,11 @@ pub fn tool_defs() -> Value {
 }
 
 pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result<Value, String> {
+    // 软件锁挡的是「坐到这台机器前的人」，而 MCP 是同一台机器上的另一个入口。
+    // 不一起挡住的话，锁了界面 AI 客户端仍能连主机、跑命令——等于没锁。
+    if state.is_locked() {
+        return Err("Causeway 已锁定，请先在应用窗口内解锁后再调用".to_string());
+    }
     match name {
         "ssh_list_hosts" => {
             let hosts = state.hosts.lock().unwrap().clone();
@@ -221,7 +265,8 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         }
         "ssh_add_host" => {
             let summary = format!("新增主机 {} ({}@{})", s(args, "name"), s(args, "username"), s(args, "host"));
-            gate(state, name, &summary).await?;
+            let level = perm_for_group(state, &s(args, "group"));
+            gate(state, level, name, &summary, Risk::Write).await?;
             let mut host = Host {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: s(args, "name"),
@@ -238,6 +283,10 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                     .unwrap_or_default(),
                 note: s(args, "note"),
                 connect_timeout_ms: state.settings.lock().unwrap().connect_timeout_ms,
+                // 权限由用户在界面里配，AI 不能自己改
+                permission: PermissionRule::default(),
+                // AI 建的主机默认记住口令；要不要记住由用户在界面里决定
+                remember_credentials: true,
                 has_password: false,
             };
             if let Some(pw) = opt_s(args, "password") {
@@ -254,7 +303,9 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         "ssh_update_host" => {
             let id = s(args, "host_id");
             let summary = format!("修改主机 {id}");
-            gate(state, name, &summary).await?;
+            // 用改前的主机权限判定，避免 AI 顺手把自己的权限调高
+            let level = perm_for_host(state, &id);
+            gate(state, level, name, &summary, Risk::Write).await?;
             let mut hosts = state.hosts.lock().unwrap();
             let host = hosts
                 .iter_mut()
@@ -274,8 +325,13 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 host.tags = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
             }
             if let Some(pw) = opt_s(args, "password") {
-                secret::set(&id, &pw).map_err(|e| e.to_string())?;
-                host.has_password = true;
+                // 用户选了「不记住」的主机，AI 也不能把口令写进密钥环
+                if host.remember_credentials {
+                    secret::set(&id, &pw).map_err(|e| e.to_string())?;
+                    host.has_password = true;
+                } else {
+                    state.unlocked.lock().unwrap().insert(id.clone(), pw);
+                }
             }
             let updated = host.clone();
             store::save_hosts(&hosts).map_err(|e| e.to_string())?;
@@ -283,20 +339,23 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         }
         "ssh_delete_host" => {
             let id = s(args, "host_id");
-            gate(state, name, &format!("删除主机 {id}")).await?;
+            let level = perm_for_host(state, &id);
+            gate(state, level, name, &format!("删除主机 {id}"), Risk::Destructive).await?;
             {
                 let mut hosts = state.hosts.lock().unwrap();
                 hosts.retain(|h| h.id != id);
                 store::save_hosts(&hosts).map_err(|e| e.to_string())?;
             }
             secret::delete(&id).ok();
+            state.unlocked.lock().unwrap().remove(&id);
             state.sftps.lock().unwrap().remove(&id);
             crate::session::close_host(state, &id);
             Ok(json!({ "deleted": id }))
         }
         "ssh_connect" => {
             let host_id = s(args, "host_id");
-            gate(state, name, &format!("连接主机 {host_id}")).await?;
+            let level = perm_for_host(state, &host_id);
+            gate(state, level, name, &format!("连接主机 {host_id}"), Risk::Write).await?;
             let target = target_for(state, &host_id)?;
             let elapsed = blocking(move || {
                 crate::ssh::conn::probe(&target).map_err(|e| e.to_string())
@@ -316,7 +375,8 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         }
         "ssh_disconnect" => {
             let host_id = s(args, "host_id");
-            gate(state, name, &format!("断开主机 {host_id}")).await?;
+            let level = perm_for_host(state, &host_id);
+            gate(state, level, name, &format!("断开主机 {host_id}"), Risk::Write).await?;
             state.sftps.lock().unwrap().remove(&host_id);
             crate::session::close_host(state, &host_id);
             Ok(json!({ "disconnected": host_id }))
@@ -324,7 +384,15 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         "ssh_exec" => {
             let host_id = s(args, "host_id");
             let command = s(args, "command");
-            gate(state, name, &format!("在 {host_id} 执行：{command}")).await?;
+            let level = perm_for_host(state, &host_id);
+            gate(
+                state,
+                level,
+                name,
+                &format!("在 {host_id} 执行：{command}"),
+                Risk::Command(&command),
+            )
+            .await?;
             let target = target_for(state, &host_id)?;
             let timeout = u64_of(args, "timeout_ms", state.settings.lock().unwrap().exec_timeout_ms);
             let result = blocking(move || {
@@ -334,36 +402,47 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             Ok(json!(result))
         }
         "ssh_sftp_upload" => {
-            gate(state, name, &format!("上传 {} -> {}", s(args, "local_path"), s(args, "remote_path"))).await?;
-            sftp_call(state, &s(args, "host_id"), SftpOp::Upload(s(args, "local_path"), s(args, "remote_path"))).await
+            let host_id = s(args, "host_id");
+            let level = perm_for_host(state, &host_id);
+            gate(state, level, name, &format!("上传 {} -> {}", s(args, "local_path"), s(args, "remote_path")), Risk::Write).await?;
+            sftp_call(state, &host_id, SftpOp::Upload(s(args, "local_path"), s(args, "remote_path"))).await
         }
         "ssh_sftp_download" => {
-            gate(state, name, &format!("下载 {} -> {}", s(args, "remote_path"), s(args, "local_path"))).await?;
-            sftp_call(state, &s(args, "host_id"), SftpOp::Download(s(args, "remote_path"), s(args, "local_path"))).await
+            let host_id = s(args, "host_id");
+            let level = perm_for_host(state, &host_id);
+            gate(state, level, name, &format!("下载 {} -> {}", s(args, "remote_path"), s(args, "local_path")), Risk::Write).await?;
+            sftp_call(state, &host_id, SftpOp::Download(s(args, "remote_path"), s(args, "local_path"))).await
         }
         "ssh_sftp_write" => {
-            gate(state, name, &format!("写入远端文件 {}", s(args, "path"))).await?;
+            let host_id = s(args, "host_id");
+            let level = perm_for_host(state, &host_id);
+            gate(state, level, name, &format!("写入远端文件 {}", s(args, "path")), Risk::Write).await?;
             let data = s(args, "content").into_bytes();
-            sftp_call(state, &s(args, "host_id"), SftpOp::Write(s(args, "path"), data)).await
+            sftp_call(state, &host_id, SftpOp::Write(s(args, "path"), data)).await
         }
         "ssh_sftp_mkdir" => {
-            gate(state, name, &format!("创建目录 {}", s(args, "path"))).await?;
-            sftp_call(state, &s(args, "host_id"), SftpOp::Mkdir(s(args, "path"))).await
+            let host_id = s(args, "host_id");
+            let level = perm_for_host(state, &host_id);
+            gate(state, level, name, &format!("创建目录 {}", s(args, "path")), Risk::Write).await?;
+            sftp_call(state, &host_id, SftpOp::Mkdir(s(args, "path"))).await
         }
         "ssh_sftp_delete" => {
+            let host_id = s(args, "host_id");
+            let level = perm_for_host(state, &host_id);
             let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
-            gate(state, name, &format!("删除 {}", s(args, "path"))).await?;
-            sftp_call(state, &s(args, "host_id"), SftpOp::Remove(s(args, "path"), recursive)).await
+            gate(state, level, name, &format!("删除 {}", s(args, "path")), Risk::Destructive).await?;
+            sftp_call(state, &host_id, SftpOp::Remove(s(args, "path"), recursive)).await
         }
         "ssh_tunnel_start" => {
             let host_id = s(args, "host_id");
+            let level = perm_for_host(state, &host_id);
             let remote_port = u64_of(args, "remote_port", 0) as u16;
             let local_port = u64_of(args, "local_port", 0) as u16;
             let mut remote_host = s(args, "remote_host");
             if remote_host.is_empty() {
                 remote_host = "127.0.0.1".to_string();
             }
-            gate(state, name, &format!("启动转发 127.0.0.1:{local_port} -> {remote_host}:{remote_port}")).await?;
+            gate(state, level, name, &format!("启动转发 127.0.0.1:{local_port} -> {remote_host}:{remote_port}"), Risk::Write).await?;
             let target = target_for(state, &host_id)?;
             let rh = remote_host.clone();
             let (handle, actual) = blocking(move || {
@@ -387,7 +466,8 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         }
         "ssh_tunnel_stop" => {
             let id = s(args, "tunnel_id");
-            gate(state, name, &format!("停止隧道 {id}")).await?;
+            let level = perm_for_tunnel(state, &id);
+            gate(state, level, name, &format!("停止隧道 {id}"), Risk::Write).await?;
             let removed = state.tunnels.lock().unwrap().remove(&id);
             match removed {
                 Some((_, handle)) => {

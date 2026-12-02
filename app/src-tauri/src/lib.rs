@@ -1,9 +1,12 @@
+mod autostart;
 mod commands;
 mod error;
+mod lock;
 mod log;
 mod mcp;
 mod model;
 mod paths;
+mod perm;
 mod secret;
 mod session;
 mod ssh;
@@ -48,14 +51,30 @@ pub fn run() {
 
             app.manage(state.clone());
 
-            // 按上次设置自动拉起 MCP 服务
+            // 软件锁：启用状态下启动即锁定，界面先出锁屏。
+            // 口令哈希读不到（密钥环条目被删、系统换了用户）时按未启用处理并告警——
+            // 锁死在没有钥匙的门后比"这次没锁"糟糕得多。
+            if state.settings.lock().unwrap().app_lock.enabled {
+                if lock::has_password() {
+                    state
+                        .locked
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    log_info!("软件锁已启用，启动即锁定");
+                } else {
+                    log_warn!("软件锁已启用但密钥环里没有解锁口令，本次按未启用处理");
+                }
+            }
+
+            // 「随软件启动自动监听」沿用上次保存的开关；enabled 只表示上次是否在跑，
+            // 真正的开关是 autoStart，避免手动停止一次就把下次自启也关掉。
             let settings = state.settings.lock().unwrap().clone();
+            let mut mcp_running = false;
             let mut running_port = settings.mcp.port;
-            if settings.mcp.enabled && !settings.mcp.token.trim().is_empty() {
-                match mcp::start(state.clone(), settings.mcp.port) {
-                    Ok(handle) => {
-                        running_port = handle.port;
-                        *state.mcp.lock().unwrap() = Some(handle);
+            if settings.mcp.auto_start {
+                match commands::ensure_mcp_started(&state) {
+                    Ok(status) => {
+                        mcp_running = true;
+                        running_port = status.port;
                     }
                     Err(e) => log_warn!("MCP 自动启动失败: {e}"),
                 }
@@ -64,9 +83,9 @@ pub fn run() {
             let runtime = RuntimeInfo {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
-                mcp_enabled: settings.mcp.enabled,
+                mcp_enabled: mcp_running,
                 mcp_port: running_port,
-                mcp_token: settings.mcp.token.clone(),
+                mcp_token: state.settings.lock().unwrap().mcp.token.clone(),
                 data_dir: dir.to_string_lossy().to_string(),
                 started_at: chrono::Local::now().to_rfc3339(),
             };
@@ -79,10 +98,20 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_hosts,
             commands::save_host,
+            commands::unlock_host,
             commands::delete_host,
             commands::test_connection,
             commands::get_settings,
             commands::save_settings,
+            commands::lock_state,
+            commands::lock_set_password,
+            commands::lock_set_enabled,
+            commands::lock_set_idle,
+            commands::lock_set_shortcut,
+            commands::lock_now,
+            commands::lock_unlock,
+            commands::startup_state,
+            commands::startup_set,
             commands::shell_open,
             commands::shell_write,
             commands::shell_resize,
@@ -114,8 +143,10 @@ pub fn run() {
             commands::mcp_status,
             commands::mcp_start,
             commands::mcp_stop,
+            commands::mcp_set_autostart,
             commands::mcp_config,
             commands::mcp_confirm,
+            commands::permission_defaults,
             commands::app_info,
         ])
         .run(tauri::generate_context!())

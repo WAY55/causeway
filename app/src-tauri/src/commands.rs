@@ -1,16 +1,19 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::State;
 
+use crate::autostart::AutostartState;
 use crate::mcp;
 use crate::mcp::tools::target_for;
-use crate::model::{HistoryEntry, Host, SessionInfo, Settings, Snippet, TunnelInfo};
+use crate::model::{HistoryEntry, Host, LockState, SessionInfo, Settings, Snippet, TunnelInfo};
 use crate::session;
 use crate::ssh::svc::{self, SftpOp};
 use crate::state::AppState;
-use crate::{paths, secret, store};
+use crate::{lock, paths, secret, store};
 
 async fn blocking<T, F>(f: F) -> Result<T, String>
 where
@@ -45,9 +48,24 @@ pub fn save_host(
     if host.id.trim().is_empty() {
         host.id = uuid::Uuid::new_v4().to_string();
     }
-    if let Some(pw) = password.filter(|p| !p.is_empty()) {
-        secret::set(&host.id, &pw).map_err(|e| e.to_string())?;
-        host.has_password = true;
+    // 口令的去向完全由「记住用户名和密码」决定：
+    //   勾选  → 只写系统密钥环（hosts.json 里只留 has_password 标记）
+    //   不勾选 → 密钥环里的旧口令一并删掉，本次输入仅留在内存里供测试/后续工具用
+    match password.filter(|p| !p.is_empty()) {
+        Some(pw) if host.remember_credentials => {
+            secret::set(&host.id, &pw).map_err(|e| e.to_string())?;
+            host.has_password = true;
+        }
+        Some(pw) => {
+            secret::delete(&host.id).ok();
+            host.has_password = false;
+            state.unlocked.lock().unwrap().insert(host.id.clone(), pw);
+        }
+        None if !host.remember_credentials => {
+            secret::delete(&host.id).ok();
+            host.has_password = false;
+        }
+        None => {}
     }
     let mut hosts = state.hosts.lock().unwrap();
     match hosts.iter_mut().find(|h| h.id == host.id) {
@@ -56,6 +74,26 @@ pub fn save_host(
     }
     store::save_hosts(&hosts).map_err(|e| e.to_string())?;
     Ok(host)
+}
+
+/// 临时记下口令：只在本次运行的内存里，不写密钥环也不落盘。
+/// 「不记住用户名和密码」的主机每次连接都要重新输入，这里保证
+/// 同一条连接派生出的 SFTP / 命令 / 隧道不用反复问。
+#[tauri::command]
+pub fn unlock_host(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    password: String,
+) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("口令不能为空".to_string());
+    }
+    state
+        .unlocked
+        .lock()
+        .unwrap()
+        .insert(host_id, password);
+    Ok(())
 }
 
 #[tauri::command]
@@ -67,6 +105,7 @@ pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(
     }
     secret::delete(&host_id).ok();
     let state = local_state(&state);
+    state.unlocked.lock().unwrap().remove(&host_id);
     session::close_host(&state, &host_id);
     state.sftps.lock().unwrap().remove(&host_id);
     Ok(())
@@ -94,9 +133,226 @@ pub fn save_settings(
     state: State<'_, Arc<AppState>>,
     settings: Settings,
 ) -> Result<Settings, String> {
+    // 兜底：启用软件锁必须有可用的解锁口令，否则下次启动会锁死在没有钥匙的门后
+    if settings.app_lock.enabled && !lock::has_password() {
+        return Err("请先设置解锁密码，再启用软件锁".to_string());
+    }
     store::save_settings(&settings).map_err(|e| e.to_string())?;
     *state.settings.lock().unwrap() = settings.clone();
     Ok(settings)
+}
+
+// ------------------------------------------------------------------ 软件锁
+
+fn lock_state_of(state: &Arc<AppState>) -> LockState {
+    let config = state.settings.lock().unwrap().app_lock.clone();
+    let (failures, cooldown_secs) = {
+        let guard = state.lock_guard.lock().unwrap();
+        let left = guard
+            .blocked_until
+            .map(|until| until.saturating_duration_since(Instant::now()).as_secs())
+            .unwrap_or(0);
+        (guard.failures, left)
+    };
+    LockState {
+        enabled: config.enabled,
+        locked: state.is_locked(),
+        has_password: lock::has_password(),
+        idle_minutes: config.idle_minutes,
+        shortcut: config.shortcut,
+        failures,
+        cooldown_secs,
+    }
+}
+
+/// 口令校验的唯一入口：成功清零计数，失败累计并给出冷却。
+///
+/// 解锁、关闭软件锁、修改密码三条路都走它——否则「改密码」那条就成了
+/// 绕开冷却的旁路，站在机器前的人可以拿它无限试。
+fn check_lock_password(state: &Arc<AppState>, password: &str) -> Result<(), String> {
+    {
+        let guard = state.lock_guard.lock().unwrap();
+        if let Some(until) = guard.blocked_until {
+            let left = until.saturating_duration_since(Instant::now()).as_secs();
+            if left > 0 {
+                return Err(format!("尝试过于频繁，请 {left} 秒后再试"));
+            }
+        }
+    }
+    if password.is_empty() {
+        return Err("请输入解锁密码".to_string());
+    }
+
+    match lock::verify(password) {
+        Ok(true) => {
+            let mut guard = state.lock_guard.lock().unwrap();
+            guard.failures = 0;
+            guard.blocked_until = None;
+            Ok(())
+        }
+        Ok(false) => {
+            let (failures, wait) = {
+                let mut guard = state.lock_guard.lock().unwrap();
+                guard.failures = guard.failures.saturating_add(1);
+                let wait = lock::cooldown_secs(guard.failures);
+                guard.blocked_until = if wait > 0 {
+                    Some(Instant::now() + Duration::from_secs(wait))
+                } else {
+                    None
+                };
+                (guard.failures, wait)
+            };
+            crate::log_warn!("软件锁解锁失败（连续 {failures} 次）");
+            if wait > 0 {
+                Err(format!("密码错误，请 {wait} 秒后重试"))
+            } else {
+                let left = lock::FREE_ATTEMPTS.saturating_sub(failures);
+                Err(format!("密码错误，还可尝试 {left} 次"))
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+pub fn lock_state(state: State<'_, Arc<AppState>>) -> LockState {
+    lock_state_of(&local_state(&state))
+}
+
+#[tauri::command]
+pub fn lock_set_password(
+    state: State<'_, Arc<AppState>>,
+    current: Option<String>,
+    next: String,
+) -> Result<LockState, String> {
+    let state = local_state(&state);
+    // 改密码要先验旧密码；第一次设置没有旧密码可验
+    if lock::has_password() {
+        check_lock_password(&state, current.as_deref().unwrap_or(""))?;
+    }
+    lock::validate_password(&next)?;
+    lock::set_password(&next).map_err(|e| e.to_string())?;
+    crate::log_info!("解锁密码已更新");
+    Ok(lock_state_of(&state))
+}
+
+#[tauri::command]
+pub fn lock_set_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+    password: Option<String>,
+) -> Result<LockState, String> {
+    let state = local_state(&state);
+    if enabled && !lock::has_password() {
+        return Err("请先设置解锁密码".to_string());
+    }
+    // 关掉软件锁同样要验密码：否则临时离开座位的人可以直接把锁关了
+    if !enabled && lock::has_password() {
+        check_lock_password(&state, password.as_deref().unwrap_or(""))?;
+    }
+
+    {
+        let mut settings = state.settings.lock().unwrap();
+        settings.app_lock.enabled = enabled;
+        store::save_settings(&settings).map_err(|e| e.to_string())?;
+    }
+
+    if !enabled {
+        state.locked.store(false, Ordering::SeqCst);
+        let mut guard = state.lock_guard.lock().unwrap();
+        guard.failures = 0;
+        guard.blocked_until = None;
+    }
+    crate::log_info!("软件锁已{}", if enabled { "启用" } else { "关闭" });
+    Ok(lock_state_of(&state))
+}
+
+#[tauri::command]
+pub fn lock_set_idle(state: State<'_, Arc<AppState>>, minutes: u64) -> Result<LockState, String> {
+    let state = local_state(&state);
+    let minutes = minutes.min(240);
+    let mut settings = state.settings.lock().unwrap();
+    settings.app_lock.idle_minutes = minutes;
+    store::save_settings(&settings).map_err(|e| e.to_string())?;
+    drop(settings);
+    Ok(lock_state_of(&state))
+}
+
+#[tauri::command]
+pub fn lock_set_shortcut(
+    state: State<'_, Arc<AppState>>,
+    shortcut: String,
+) -> Result<LockState, String> {
+    let state = local_state(&state);
+    let text = normalize_shortcut(&shortcut)?;
+    let mut settings = state.settings.lock().unwrap();
+    settings.app_lock.shortcut = text;
+    store::save_settings(&settings).map_err(|e| e.to_string())?;
+    drop(settings);
+    Ok(lock_state_of(&state))
+}
+
+/// 快捷键只做形状校验（至少「修饰键 + 一个键」），真正的匹配在前端，
+/// 因为只有那里拿得到键盘事件。
+fn normalize_shortcut(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    if text.chars().count() > 64 {
+        return Err("快捷键太长".to_string());
+    }
+    let parts: Vec<&str> = text.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return Err("快捷键需要修饰键加一个按键，例如 Ctrl+Alt+L".to_string());
+    }
+    Ok(parts.join("+"))
+}
+
+/// 立即加锁。只改运行时状态并落一份配置不变；界面遮罩由前端根据返回值渲染。
+#[tauri::command]
+pub fn lock_now(state: State<'_, Arc<AppState>>) -> Result<LockState, String> {
+    let state = local_state(&state);
+    if !state.settings.lock().unwrap().app_lock.enabled {
+        return Err("软件锁未启用".to_string());
+    }
+    if !lock::has_password() {
+        return Err("还没有设置解锁密码".to_string());
+    }
+    state.locked.store(true, Ordering::SeqCst);
+    crate::log_info!("软件锁已锁定");
+    Ok(lock_state_of(&state))
+}
+
+#[tauri::command]
+pub fn lock_unlock(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> Result<LockState, String> {
+    let state = local_state(&state);
+    if !state.is_locked() {
+        return Ok(lock_state_of(&state));
+    }
+    check_lock_password(&state, &password)?;
+    state.locked.store(false, Ordering::SeqCst);
+    crate::log_info!("软件锁已解锁");
+    Ok(lock_state_of(&state))
+}
+
+// ------------------------------------------------------------------ 开机自启
+
+/// 读系统里真实的自启登记项，不读 config.json：用户可能在系统侧直接关掉。
+#[tauri::command]
+pub fn startup_state() -> AutostartState {
+    crate::autostart::state()
+}
+
+/// 打开 / 关闭开机自启。即时生效，返回操作后的真实状态而不是请求值。
+#[tauri::command]
+pub fn startup_set(enabled: bool) -> Result<AutostartState, String> {
+    let state = crate::autostart::set_enabled(enabled)?;
+    crate::log_info!("开机自启已{}", if state.enabled { "开启" } else { "关闭" });
+    Ok(state)
 }
 
 // ------------------------------------------------------------------ 终端会话
@@ -563,7 +819,10 @@ pub fn ui_save(state: State<'_, Arc<AppState>>, ui: Value) -> Result<(), String>
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatus {
+    /// 当前是否在监听
     pub enabled: bool,
+    /// 是否随软件启动自动监听（持久化）
+    pub auto_start: bool,
     pub port: u16,
     pub token: String,
     pub url: String,
@@ -581,10 +840,49 @@ fn status_of(state: &Arc<AppState>) -> McpStatus {
         .unwrap_or(settings.mcp.port);
     McpStatus {
         enabled: running,
+        auto_start: settings.mcp.auto_start,
         port,
         token: settings.mcp.token.clone(),
         url: format!("http://127.0.0.1:{port}/mcp"),
     }
+}
+
+/// 拉起 MCP 监听。启动流程与设置页的「启动」按钮共用，避免两处逻辑漂移：
+/// 令牌为空时自动生成，绑定端口以实际结果为准并落盘。
+pub fn ensure_mcp_started(state: &Arc<AppState>) -> Result<McpStatus, String> {
+    if state.mcp.lock().unwrap().is_some() {
+        return Ok(status_of(state));
+    }
+
+    let (port, token) = {
+        let settings = state.settings.lock().unwrap();
+        (settings.mcp.port, settings.mcp.token.clone())
+    };
+    let token = if token.trim().is_empty() {
+        random_token()
+    } else {
+        token
+    };
+
+    let handle = mcp::start(state.clone(), port)?;
+    let bound = handle.port;
+
+    {
+        let mut settings = state.settings.lock().unwrap();
+        settings.mcp.enabled = true;
+        settings.mcp.port = bound;
+        settings.mcp.token = token.clone();
+        store::save_settings(&settings).ok();
+    }
+    *state.mcp.lock().unwrap() = Some(handle);
+
+    Ok(McpStatus {
+        enabled: true,
+        auto_start: state.settings.lock().unwrap().mcp.auto_start,
+        port: bound,
+        token,
+        url: format!("http://127.0.0.1:{bound}/mcp"),
+    })
 }
 
 #[tauri::command]
@@ -594,36 +892,7 @@ pub fn mcp_status(state: State<'_, Arc<AppState>>) -> McpStatus {
 
 #[tauri::command]
 pub async fn mcp_start(state: State<'_, Arc<AppState>>) -> Result<McpStatus, String> {
-    let state = local_state(&state);
-    if state.mcp.lock().unwrap().is_some() {
-        return Ok(status_of(&state));
-    }
-
-    let (port, token) = {
-        let mut settings = state.settings.lock().unwrap().clone();
-        if settings.mcp.token.trim().is_empty() {
-            settings.mcp.token = random_token();
-        }
-        (settings.mcp.port, settings.mcp.token.clone())
-    };
-
-    let handle = mcp::start(state.clone(), port)?;
-    let bound = handle.port;
-
-    let mut settings = state.settings.lock().unwrap().clone();
-    settings.mcp.enabled = true;
-    settings.mcp.port = bound;
-    settings.mcp.token = token.clone();
-    store::save_settings(&settings).ok();
-    *state.settings.lock().unwrap() = settings;
-    *state.mcp.lock().unwrap() = Some(handle);
-
-    Ok(McpStatus {
-        enabled: true,
-        port: bound,
-        token,
-        url: format!("http://127.0.0.1:{bound}/mcp"),
-    })
+    ensure_mcp_started(&local_state(&state))
 }
 
 #[tauri::command]
@@ -637,6 +906,17 @@ pub fn mcp_stop(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     store::save_settings(&settings).ok();
     *state.settings.lock().unwrap() = settings;
     Ok(())
+}
+
+/// 只改「随软件启动」开关：本次是否监听不受影响，下次启动按新值决定。
+#[tauri::command]
+pub fn mcp_set_autostart(state: State<'_, Arc<AppState>>, enabled: bool) -> Result<McpStatus, String> {
+    {
+        let mut settings = state.settings.lock().unwrap();
+        settings.mcp.auto_start = enabled;
+        store::save_settings(&settings).map_err(|e| e.to_string())?;
+    }
+    Ok(status_of(&local_state(&state)))
 }
 
 #[tauri::command]
@@ -665,6 +945,12 @@ pub fn mcp_config(state: State<'_, Arc<AppState>>) -> String {
     .unwrap_or_default()
 }
 
+/// 黑名单的出厂值：设置页「恢复默认」用，避免前端维护第二份清单
+#[tauri::command]
+pub fn permission_defaults() -> Vec<String> {
+    crate::perm::default_blacklist()
+}
+
 #[tauri::command]
 pub fn mcp_confirm(state: State<'_, Arc<AppState>>, id: String, allow: bool) -> Result<(), String> {
     if let Some(tx) = state.pending.lock().unwrap().remove(&id) {
@@ -683,7 +969,7 @@ pub fn app_info(state: State<'_, Arc<AppState>>) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "dataDir": paths::data_dir().to_string_lossy(),
         "logPath": paths::log_path().to_string_lossy(),
-        "writePolicy": state.settings.lock().unwrap().write_policy,
+        "permission": state.settings.lock().unwrap().permissions.global,
     })
 }
 

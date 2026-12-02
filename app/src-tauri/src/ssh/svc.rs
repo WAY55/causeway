@@ -20,6 +20,13 @@ fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// 申请 pty 时声明的终端类型。
+///
+/// 它同时是前端的颜色能力依据（`SessionInfo.term` → `src/theme.ts::detectTerminal`）：
+/// 改这里就等于告诉远端「本终端支持 256 色」，前端会据此决定要不要上扩展色板，
+/// 因此两边要一起改，别只改一边。
+pub const PTY_TERM: &str = "xterm-256color";
+
 // ---------------------------------------------------------------- 一次性命令
 
 pub fn exec(
@@ -165,7 +172,7 @@ fn run_shell(
 ) -> AppResult<()> {
     let session = open_session(target)?;
     let mut channel = session.channel_session()?;
-    channel.request_pty("xterm-256color", None, Some((cols, rows, 0, 0)))?;
+    channel.request_pty(PTY_TERM, None, Some((cols, rows, 0, 0)))?;
     channel.shell()?;
     session.set_blocking(false);
     notify("open", "");

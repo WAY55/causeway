@@ -1,6 +1,6 @@
 [package]
 name = "causeway"
-version = "1.0.1"
+version = "1.0.2"
 description = "Causeway — SSH 工作台"
 authors = ["Causeway"]
 edition = "2021"
@@ -38,6 +38,20 @@ sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
 rand = "0.8"
+
+# libssh2 在 Windows 上默认用系统 CNG 后端（没有 ed25519、默认关 ECDSA），
+# 只能提供 diffie-hellman 组，连不上 OpenSSH 9.9+ 的默认配置。
+# 打开 openssl-on-win32 让它改用 OpenSSL 后端：curve25519/ecdh/ed25519/aes-gcm 全都回来。
+# OpenSSL 静态库由 app/.cargo/config.toml 里的 OPENSSL_DIR 指向 app/vendor/openssl。
+[target.'cfg(windows)'.dependencies]
+libssh2-sys = { version = "0.3", features = ["openssl-on-win32"] }
+# 开机自启直接写 HKCU 的 Run 项（见 autostart.rs）。这几个模块本来就随
+# keyring / tauri 进树，显式声明只是把版本对齐到已有的 0.61，不引入新依赖。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Registry",
+] }
 
 [profile.release]
 # 原设置为 codegen-units = 1 + lto = true（fat LTO），会让 546 个依赖串行

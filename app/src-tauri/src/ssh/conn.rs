@@ -40,15 +40,19 @@ fn fingerprint(key: &[u8]) -> String {
 
 /// known_hosts 采用极简格式：`host:port sha256:<hex>`，逐行比对。
 /// 未知主机首次连接即写入（TOFU）；不一致立即拒绝（fail-closed）。
+///
+/// 同一台主机允许记录多条（服务器换了主机密钥类型时，会协商到另一种密钥）：
+/// 只要其中任意一条与本次协商到的密钥一致就放行，全部不一致才拒绝。
 fn verify_host_key(session: &Session, host: &str, port: u16) -> AppResult<()> {
     let (key, _kind) = session
         .host_key()
         .ok_or_else(|| AppError::new("服务器未提供主机密钥"))?;
-    let actual = fingerprint(key);
+    let actual = format!("sha256:{}", fingerprint(key));
     let id = format!("{host}:{port}");
     let path = paths::known_hosts_path();
 
     let mut lines: Vec<String> = Vec::new();
+    let mut recorded: Vec<String> = Vec::new();
     if path.exists() {
         let raw = fs::read_to_string(&path)
             .map_err(|e| AppError::new(format!("known_hosts 无法读取（拒绝连接）: {e}")))?;
@@ -63,21 +67,29 @@ fn verify_host_key(session: &Session, host: &str, port: u16) -> AppResult<()> {
                 return Err(AppError::new("known_hosts 内容无法解析，已拒绝连接"));
             };
             if h == id {
-                if fp == format!("sha256:{actual}") {
-                    return Ok(());
-                }
-                log_warn!("主机密钥不匹配: {id}");
-                return Err(AppError::new(format!(
-                    "主机密钥与记录不一致，可能遭受中间人攻击（{id}）。\
-                     确认无误后请删除 {} 中对应行再重试。",
-                    path.display()
-                )));
+                recorded.push(fp.to_string());
             }
             lines.push(line.to_string());
         }
     }
 
-    lines.push(format!("{id} sha256:{actual}"));
+    if !recorded.is_empty() {
+        if recorded.iter().any(|fp| *fp == actual) {
+            return Ok(());
+        }
+        log_warn!("主机密钥不匹配: {id}（记录 {recorded:?}，实际 {actual}）");
+        return Err(AppError::new(format!(
+            "主机密钥与记录不一致（{id}）。\n\
+             记录值：{}\n本次协商：{actual}\n\
+             这可能是中间人攻击；也可能是刚升级过 Causeway —— 加密后端换成 OpenSSL 后\
+             会改用另一种主机密钥类型（旧记录多为 RSA，新的可能是 ECDSA / Ed25519）。\n\
+             确认服务器身份无误后，删除 {} 中该行再重连。",
+            recorded.join(" / "),
+            path.display()
+        )));
+    }
+
+    lines.push(format!("{id} {actual}"));
     let _ = fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
     let mut file = fs::OpenOptions::new()
         .create(true)
@@ -115,6 +127,26 @@ fn authenticate(session: &mut Session, target: &Target) -> AppResult<()> {
     Ok(())
 }
 
+/// 握手失败的提示：`-5 / KEX_FAILURE` 几乎都是「两边没有共同的密钥交换算法」。
+///
+/// 这条错误以前只显示 libssh2 原文（Unable to exchange encryption keys），
+/// 看不出是客户端构建的问题还是服务器太老。Windows 上 libssh2 默认用 WinCNG
+/// 后端，不打开 ECDSA 就只提供 diffie-hellman 组，而 OpenSSH 9.9+ 的默认
+/// KEX 列表已经没有有限域 DH，于是必然握手失败——把原因直接写进提示里。
+fn handshake_error(target: &Target, error: &ssh2::Error) -> AppError {
+    if matches!(error.code(), ssh2::ErrorCode::Session(-5)) {
+        return AppError::new(format!(
+            "SSH 握手失败: {error}\n\
+             与 {}:{} 没有共同的密钥交换算法：现代服务器（OpenSSH 9.9+）默认只提供 \
+             curve25519 / ecdh / 混合后量子算法，不再提供有限域 DH。\
+             自建打包请确认启用了 openssl-on-win32（见 app/.cargo/config.toml 与 \
+             src-tauri/Cargo.toml），或在服务器端临时放开 diffie-hellman-group14-sha256。",
+            target.host, target.port
+        ));
+    }
+    AppError::new(format!("SSH 握手失败: {error}"))
+}
+
 /// 建立一条已完成握手与认证的会话。每个能力（终端 / 命令 / SFTP / 隧道）
 /// 各持有一条独立会话，规避 libssh2 会话非线程安全的问题。
 pub fn open_session(target: &Target) -> AppResult<Session> {
@@ -127,9 +159,10 @@ pub fn open_session(target: &Target) -> AppResult<Session> {
     let mut session = Session::new()?;
     session.set_tcp_stream(tcp);
     session.set_timeout(target.timeout_ms.min(u32::MAX as u64) as u32);
-    session
-        .handshake()
-        .map_err(|e| AppError::new(format!("SSH 握手失败: {e}")))?;
+    if let Err(error) = session.handshake() {
+        log_warn!("握手失败 {}:{} — {error}", target.host, target.port);
+        return Err(handshake_error(target, &error));
+    }
     verify_host_key(&session, &target.host, target.port)?;
     authenticate(&mut session, target)?;
     Ok(session)

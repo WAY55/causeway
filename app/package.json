@@ -1,7 +1,7 @@
 {
   "name": "causeway",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "Causeway — 跨平台 SSH 工作台（Tauri）",
   "scripts": {

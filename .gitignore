@@ -18,6 +18,8 @@ app/src-tauri/target/
 app/src-tauri/gen/
 # vite 运行期临时文件（含本机绝对路径）
 app/vite.config.ts.timestamp-*.mjs
+# libssh2 的 OpenSSL 后端所需的静态库（用 app/scripts/fetch-openssl.ps1 生成，13MB 不入库）
+app/vendor/
 
 # 含本机 MCP 令牌，勿提交
 opencode.json

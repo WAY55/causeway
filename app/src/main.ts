@@ -14,9 +14,21 @@ import { emitBus, onBus } from "./bus";
 import type { AppContext } from "./context";
 import { installDesktopBehaviors } from "./desktop";
 import { Layout } from "./layout";
+import {
+  initLock,
+  isCapturingShortcut,
+  isLocked,
+  lockAccel,
+  lockEnabled,
+  lockNow,
+  matchesLockShortcut,
+  onLockChange,
+  onUnlocked,
+} from "./lock";
 import { createHistoryPane } from "./panes/history-pane";
 import { createHostsPane } from "./panes/hosts-pane";
 import { createSnippetsPane } from "./panes/snippets-pane";
+import { LEVEL_NAME } from "./permissions";
 import {
   flushPrefs,
   getPrefs,
@@ -38,6 +50,7 @@ import { loadHistory } from "./stores/history";
 import { loadSnippets } from "./stores/snippets";
 import { applyTheme, themeMeta, THEMES, watchSystemTheme, type ThemeChoice } from "./theme";
 import { closePopover, dialog, escapeHtml, errorText, icon, isPopoverOpen, popover, toast } from "./ui";
+import { promptHostPassword, type CredentialInput } from "./views/credential";
 import { openHostEditor } from "./views/host-editor";
 import { isPaletteOpen, openPalette } from "./views/palette";
 import { Workspace } from "./workspace";
@@ -70,6 +83,7 @@ app.innerHTML = `
     <div class="status-active" id="status-active"></div>
     <span class="grow"></span>
     <div class="status-meta">
+      <button type="button" class="status-lock" id="status-lock" hidden></button>
       <span id="status-count"></span>
       <span class="status-sep"></span>
       <button type="button" class="status-theme" id="status-theme"></button>
@@ -81,6 +95,7 @@ const newSessionButton = document.getElementById("btn-new-session")!;
 const statusActive = document.getElementById("status-active")!;
 const statusCount = document.getElementById("status-count")!;
 const statusTheme = document.getElementById("status-theme")!;
+const statusLock = document.getElementById("status-lock") as HTMLButtonElement;
 
 let hosts: Host[] = [];
 const ctx = {} as AppContext;
@@ -101,10 +116,80 @@ async function reloadHosts(): Promise<void> {
   emitBus("hosts");
 }
 
+/**
+ * 把用户刚输入的口令落到该去的地方：勾了「记住」进密钥环，否则只留内存。
+ * 返回 false 表示写盘失败（已弹提示），调用方不要继续连接。
+ */
+async function applyCredential(host: Host, input: CredentialInput): Promise<boolean> {
+  try {
+    if (input.remember) {
+      const saved = await api.saveHost({ ...host, rememberCredentials: true }, input.password);
+      const index = hosts.findIndex((item) => item.id === saved.id);
+      if (index >= 0) hosts[index] = saved;
+      else hosts.push(saved);
+    } else {
+      // 之前可能勾过「记住」：这次选择不记住，就把密钥环里的旧口令也清掉
+      if (host.rememberCredentials || host.hasPassword) {
+        const saved = await api.saveHost({ ...host, rememberCredentials: false }, "");
+        const index = hosts.findIndex((item) => item.id === saved.id);
+        if (index >= 0) hosts[index] = saved;
+      }
+      await api.unlockHost(host.id, input.password);
+    }
+    emitBus("hosts");
+    return true;
+  } catch (error) {
+    toast(errorText(error), true);
+    return false;
+  }
+}
+
+/**
+ * 连接前确认「这次拿什么口令」。
+ *
+ * 三种情况：
+ *   私钥认证 / 已记住且密钥环里确实有口令 → 直接放行，不打扰用户；
+ *   没记住 / 还没存过口令 → 弹窗问一次，用户点取消就返回 false，调用方不建会话。
+ *
+ * 口令去向由「记住用户名和密码」决定：勾了就写系统密钥环，不勾就只在本次
+ * 运行的内存里留一份（后端 unlock_host），保证这次连接派生的 SFTP / 命令
+ * 页不用再问一遍——但重新连接时仍会重新询问。
+ */
+async function requestCredentials(host: Host): Promise<boolean> {
+  if (host.auth !== "password") return true;
+  if (host.rememberCredentials && host.hasPassword) return true;
+
+  const input = await promptHostPassword(host);
+  if (!input) return false;
+  return applyCredential(host, input);
+}
+
+/** 服务器拒绝了口令（密钥环里的过期 / 改过密码），重新问一次再连 */
+function isRejectedCredential(error: string): boolean {
+  return /认证失败|Authentication failed|缺少登录口令/.test(error);
+}
+
+/**
+ * 建会话并连接；如果失败原因是口令被拒，就再问一次口令并重连同一会话。
+ *
+ * 没有这一步的话，「记住的口令过期」会变成死路：既不会重新询问，
+ * 终端里只有一行认证失败，用户得自己想到去编辑主机里改。
+ */
+async function connectWithCredentialRetry(id: string, host: Host): Promise<void> {
+  const error = await sessions.connect(id, host);
+  if (!error || host.auth !== "password" || !isRejectedCredential(error)) return;
+
+  const input = await promptHostPassword(host);
+  if (!input) return;
+  if (!(await applyCredential(host, input))) return;
+  await sessions.connect(id, host);
+}
+
 async function openSession(host: Host): Promise<void> {
+  if (!(await requestCredentials(host))) return;
   const id = sessions.create(host);
   workspace.openTerminal(id);
-  await sessions.connect(id, host);
+  await connectWithCredentialRetry(id, host);
 }
 
 async function editHost(host: Host | null): Promise<void> {
@@ -121,7 +206,14 @@ Object.assign(ctx, {
   getHosts: () => hosts,
   reloadHosts,
   openSession,
-  openTool: (hostId: string, tool: "command" | "sftp" | "tunnels") => workspace.openTool(hostId, tool),
+  // 工具页（命令 / SFTP / 隧道）同样要连接，没记住口令时先问一次再开
+  openTool: (hostId: string, tool: "command" | "sftp" | "tunnels") => {
+    const host = hosts.find((item) => item.id === hostId);
+    if (!host) return;
+    void (async () => {
+      if (await requestCredentials(host)) workspace.openTool(hostId, tool);
+    })();
+  },
   openSettings: () => workspace.openSettings(),
   editHost,
 });
@@ -130,11 +222,16 @@ workspace.onNewSession = () => openHostPicker(newSessionButton);
 // 标签右键的「重新连接」和空状态里的主机快捷键都走同一条开会话路径
 workspace.onOpenHost = (host) => void openSession(host);
 // 分屏：按同一主机再开一条独立会话（独立 SSH 连接），交给 workspace 挂到第二屏
-workspace.onCreateSessionFor = (hostId) => {
+workspace.onCreateSessionFor = async (hostId) => {
   const host = hosts.find((item) => item.id === hostId);
-  if (!host) return null;
+  if (!host) {
+    toast("主机已被删除", true);
+    return null;
+  }
+  // 取消输入口令就不建会话，也不要在分屏里留一格空窗
+  if (!(await requestCredentials(host))) return null;
   const id = sessions.create(host);
-  void sessions.connect(id, host);
+  void connectWithCredentialRetry(id, host);
   return id;
 };
 
@@ -203,6 +300,23 @@ function openThemeMenu(anchor: HTMLElement): void {
     });
   });
 }
+
+/* ------------------------------------------------------------------ 软件锁 */
+
+/**
+ * 状态栏的锁按钮：软件锁启用时才出现，点一下立刻加锁。
+ * 未启用时整块隐藏——灰着的按钮只是噪音。
+ */
+function syncLockUi(): void {
+  const enabled = lockEnabled();
+  statusLock.hidden = !enabled;
+  if (!enabled) return;
+  statusLock.innerHTML = `${icon("lock", 12)}<span>软件锁</span>`;
+  const accel = lockAccel();
+  statusLock.title = accel ? `立即加锁（${accel}）` : "立即加锁";
+}
+
+statusLock.addEventListener("click", () => void lockNow());
 
 /* ------------------------------------------------------------------ 菜单栏 */
 
@@ -397,6 +511,15 @@ function viewEntries(): MenuEntry[] {
 
 function toolsEntries(): MenuEntry[] {
   return [
+    {
+      kind: "item",
+      label: "立即加锁",
+      icon: "lock",
+      accel: lockAccel() ?? undefined,
+      disabled: !lockEnabled(),
+      run: () => void lockNow(),
+    },
+    { kind: "sep" },
     { kind: "item", label: "设置", icon: "gear", run: () => workspace.openSettings() },
     { kind: "item", label: "键盘快捷键", run: () => showShortcuts() },
     { kind: "sep" },
@@ -494,6 +617,16 @@ document.querySelectorAll<HTMLButtonElement>(".menu-trigger").forEach((trigger) 
 /* ------------------------------------------------------------------ 说明弹窗 */
 
 function showShortcuts(): void {
+  const accel = lockAccel();
+  // 快捷键可自定义，这里显示当前配置而不是写死 Ctrl+Alt+L
+  const lockHint = accel
+    ? accel
+        .split("+")
+        .map((part) => `<kbd>${escapeHtml(part)}</kbd>`)
+        .join("")
+    : lockEnabled()
+      ? "未设置"
+      : "未启用";
   void dialog({
     title: "键盘快捷键",
     body: `
@@ -506,6 +639,7 @@ function showShortcuts(): void {
         <span>关闭当前标签 / 分屏</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>W</kbd></b>
         <span>下一个 / 上一个标签</span><b><kbd>Ctrl</kbd><kbd>Tab</kbd> / <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Tab</kbd></b>
         <span>主机窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>B</kbd></b>
+        <span>立即加锁</span><b>${lockHint}</b>
         <span>历史命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>J</kbd></b>
         <span>常用命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>K</kbd></b>
         <span>查找条内 上/下一个</span><b><kbd>Shift</kbd><kbd>Enter</kbd> / <kbd>Enter</kbd></b>
@@ -614,7 +748,9 @@ function showConfirm(request: ConfirmRequest): void {
       <h3>AI 请求执行写操作</h3>
       <p class="modal-body">工具 <code>${escapeHtml(request.tool)}</code></p>
       <pre class="output">${escapeHtml(request.summary)}</pre>
-      <p class="modal-hint">120 秒内未处理将自动拒绝。</p>
+      <p class="modal-hint">${
+        request.level ? `触发依据：${escapeHtml(LEVEL_NAME[request.level])}。` : ""
+      }120 秒内未处理将自动拒绝。</p>
       <div class="modal-actions">
         <button data-deny>拒绝</button>
         <button class="primary" data-allow>允许</button>
@@ -672,6 +808,18 @@ window.addEventListener("resize", () => {
 window.addEventListener(
   "keydown",
   (event) => {
+    // 锁屏在手：界面其余部分一律不响应快捷键（输入解锁密码由遮罩自己处理）；
+    // 录制加锁快捷键期间同样整段让路，否则会顺手把别的动作也触发了
+    if (isLocked() || isCapturingShortcut()) return;
+
+    // 立即加锁：快捷键可配置，所以必须在下面那些固定组合之前判断
+    if (matchesLockShortcut(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      void lockNow();
+      return;
+    }
+
     // Esc 优先关查找条：焦点已经回到终端时也能关掉（弹窗/菜单开着时让给它们）
     if (
       event.key === "Escape" &&
@@ -775,6 +923,16 @@ async function boot(): Promise<void> {
     mock.installMockBackend();
   }
 
+  // 软件锁放在启动流程的最前面：启动即锁定时，遮罩越早盖上越好，
+  // 否则会先闪一下主界面（哪怕只有一两百毫秒）再被盖住。
+  onLockChange(() => syncLockUi());
+  onUnlocked(() => {
+    // 解锁后把焦点还给终端，并重排一次——锁屏期间窗口可能被拖过大小
+    workspace.refitActive();
+    sessions.focusActive();
+  });
+  await initLock();
+
   await loadPrefs();
   applyTheme(getPrefs().theme);
 
@@ -791,6 +949,7 @@ async function boot(): Promise<void> {
   layout.clampFloats();
   layout.render();
   syncStatus();
+  syncLockUi();
 
   // 主题跟随系统时，系统切换深浅色要实时反映
   watchSystemTheme(() => {

@@ -13,6 +13,7 @@
 | 主题令牌与终端配色 | `src/theme.ts` + `src/styles.css` |
 | 会话与终端池 | `src/sessions.ts` |
 | 标签页与内容区 | `src/workspace.ts` |
+| 软件锁（锁屏、空闲计时、加锁快捷键） | `src/lock.ts` |
 | 三类窗格内容 | `src/panes/*.ts` |
 | 历史命令 / 常用命令数据 | `src/stores/*.ts` |
 
@@ -301,17 +302,44 @@ WebView 自带一堆浏览器行为，在桌面程序里都是噪音。`installD
 
 xterm 不读 CSS 变量，所以 `theme.ts` 里维护一份 ANSI 调色板：
 两套 16 色（深色版/浅色版）+ 每个主题自己的背景、前景、光标、选区色。
-切换主题时：
+
+但 16 色只是基础。`ls --color`、htop、bat 这类程序在 256 色终端上会用 16–255 号色，
+而 xterm 内置扩展板是按「纯黑底 + 纯色」定的：深色主题里 `#00005f` 与底色几乎重合，
+浅色主题里 `#ffffff` 直接糊在白底上。所以终端配色按**终端能力**分三档：
+
+| `SessionInfo.term` | 档位 | 基础 16 色 | 16–255 扩展 |
+| --- | --- | --- | --- |
+| `*-direct` / `*-24bit` / `*-truecolor` | truecolor | 主题色板 | 按底色校正的扩展板 |
+| 名字含 `256`，或 kitty / alacritty / wezterm 等现代终端 | 256 | 主题色板 | 同上 |
+| xterm / screen / tmux / rxvt / vt / linux / ansi 等 16 色族 | 16 | 主题色板 | 不设置，交回 xterm 默认值 |
+| `dumb` / 认不出来的名字 | mono | 安全默认板（Tango 深浅两版） | 不设置 |
+
+- **检测**：`detectTerminal(term)` 只解析字符串，不探测远端。`term` 来自后端
+  `ssh/svc.rs` 的 `PTY_TERM`（经 `SessionInfo.term` 回传，与前端 `DEFAULT_TERM` 必须一致）；
+  为空时按 `DEFAULT_TERM` 解析，绝不猜「大概是 256 色」。
+- **映射**：扩展板不查表，按主题底色现算——标准 6×6×6 立方 + 24 级灰阶，逐色与背景算
+  WCAG 对比度，不足 3:1 的朝白（深色底）或黑（浅色底）二分混合到刚好够用。
+  够用的色原样保留，所以色相和层次都还在。16 号（扩展黑）例外：它跟随主题的基础黑，
+  免得拿它当背景的 TUI（htop 面板）突然多出一块灰。结果按主题缓存并 `Object.freeze`。
+- **回退**：未知终端仍然用主题的底色/前景（界面不割裂），但 ANSI 换成中性安全板；
+  认不出的名字不会被当成 256 色处理，避免浅色主题下白底白字。
+
+切换或连接时：
 
 ```
 setTheme(choice)
-  → updatePrefs({ theme })          // 持久化 + 通知布局
-  → applyTheme(choice)              // data-theme / color-scheme
-  → sessions.applyTheme()           // 遍历已存在的 xterm 实例改 options.theme
+  → updatePrefs({ theme })              // 持久化 + 通知布局
+  → applyTheme(choice)                  // data-theme / color-scheme
+  → sessions.applyTheme()               // 逐个终端按自己的档位重算 options.theme
+
+connect()
+  → shell_open 返回 SessionInfo.term     // 建终端时还不知道 TERM，先按默认档位上色
+  → applyProfile(entry, detectTerminal(info.term))
 ```
 
-关键点是第 3 步：**已经打开的终端也要换色**，否则会出现「界面变白、终端还黑着」。
-浅色主题下 ANSI 用深色版本（`#cf222e` 之类），保证白底上的命令输出依然可读。
+关键点是**已经打开**的终端也要换色，否则会出现「界面变白、终端还黑着」。
+`applyProfile` 只在档位（depth / safe）真的变化时才重设 `options.theme`，
+避免重连时白做一次整屏重绘。
 
 ### 4.4 对比度与层级
 
@@ -455,6 +483,61 @@ MCP 的 `ssh_connect` / `ssh_disconnect` 复用同一张会话表：
 `ssh_disconnect` 会关闭该主机下的全部终端会话（`session::close_host`），
 删除主机同样会连带关闭会话，不会留下悬挂线程。
 
+### 5.7 主机编辑器与口令
+
+**弹窗不会被误关。** 新建/编辑主机是长表单，遮罩点击一律不关窗，
+只有右上角 `×` 与底部「取消」算显式关闭（`Esc` 也不关，避免填到一半手滑；
+单输入的口令弹窗才允许 `Esc` 取消）。遮罩仍保留半透明模糊，用于聚焦视线。
+
+**口令可切明文。** `secretInputHtml()`（`ui.ts`）输出「输入框 + 内嵌眼睛按钮」，
+`[data-secret-toggle]` 由 `bindSecretToggles()` 统一绑定：切换 `type` 后按钮图标与
+`aria-pressed` 同步，光标回到末尾。用 `<button>` 而非图标 `<span>`，
+既可以用键盘触发，也避免点按钮时触发 `label` 聚焦输入框的副作用——
+所以口令字段用 `div.field` 而不是 `label.field`（见 `styles.css` 里补的 div 版式）。
+
+**「记住用户名和密码」决定口令去哪。** 勾选 → 写系统密钥环，`hosts.json` 只留
+`hasPassword`；不勾选 → 密钥环里的旧口令一并清掉，`hasPassword=false`，
+每次连接都由 `promptHostPassword()` 重新询问，用户点取消就不建会话（不留下空标签）。
+新口令在 `save_host` / `unlock_host` 里还有一条内存去向：`AppState.unlocked`
+（仅本次运行），让当前连接派生的 SFTP / 命令 / 隧道页不用重复问，
+退出即失效，也不影响「重新连接仍要输入」。
+
+判定集中在 `main.ts::requestCredentials()`：除私钥认证与「已记住且已有口令」外都要问，
+开会话、分屏（`onCreateSessionFor`，因此改成异步）、重连、工具页都走同一条路径。
+
+**口令被拒时会重问。** 密钥环里的口令可能已经过期（服务器改过密码），
+`connectWithCredentialRetry()` 在 `sessions.connect()` 返回「认证失败 / 缺少登录口令」时
+再弹一次口令框，写回密钥环后用**同一个会话 id** 重连（终端缓冲保留）。
+没有这一步，「记住的口令」一旦错了就只剩「去编辑主机里改」这一条隐蔽出路。
+相应地 `sessions.connect()` 会把失败原因作为返回值交出来，而不是自己吞掉。
+
+### 5.8 软件锁：锁界面，不锁会话
+
+软件锁是**界面门禁**，不是会话管理：锁定时 SSH 连接、端口转发、SFTP 句柄、终端缓冲区
+全部保留，解锁后回到锁之前的样子。它解决的是「离开工位时盖一层」，不是「退出登录」。
+
+- **默认关闭**。开关、空闲分钟数、快捷键存在 `config.json` 的 `lock` 里；
+  启用必须有解锁口令，**关锁也要再验一次口令**——否则临时走开的人直接就能把锁关掉。
+- **口令只存哈希**。`v1$<迭代>$<salt>$<hash>`，SHA-256 迭代 12 万次，落在系统密钥环的
+  `cn.causeway.desktop / app-lock` 条目。前端拿不到明文，后端也只做比对。
+  代价是**忘记即无法找回**：删掉该密钥环条目等于重置（这是界面锁，不加密磁盘）。
+- **启动即锁**。`enabled` 且口令存在时，后端在 `setup()` 里就把 `locked` 置位，
+  前端 `initLock()` 看到 `locked === true` 直接出锁屏，不会先闪一下主界面再盖住。
+- **锁定时**：整屏遮罩（`backdrop-filter` 模糊 + 主题 `--overlay` 底色），`.app` 再叠一层
+  `filter: blur()`；同时把 `body` 里除遮罩外的节点设为 `inert`。只靠遮罩只能挡鼠标，
+  `Tab` 仍会把焦点送进底下的输入框。状态栏、菜单、快捷键同时失效——
+  `main.ts` 的全局 keydown 第一行就是 `if (isLocked()) return`。
+- **MCP 一起挡住**。`tools::dispatch` 开头检查 `state.is_locked()` 直接返错：
+  不挡的话锁了界面、AI 客户端照样能连主机跑命令，等于没锁。
+- **空闲自动加锁只在前端计时**，因为闲置要靠真实键鼠事件判定。判据用「上次活动时间戳」
+  而不是倒计时累加——窗口最小化后定时器会被降频，累加式会漏时间，时间戳比较在回到
+  前台的那一拍就能判出该锁了。`idleMinutes = 0` 即不启用。
+- **立即加锁有四条入口**：状态栏按钮、工具菜单、设置页按钮、自定义快捷键。
+  四条都走 `lock.ts::lockNow()`，「锁上」与「盖遮罩」永远成对发生。
+- **失败处理**：前 5 次只提示剩余次数，第 6 次起冷却 30s、逐次翻倍、封顶 300s。
+  冷却记在内存（重启清零），既不怕系统时钟被调，也不会把锁死时间写到磁盘上被改。
+  改密码、关锁与解锁共用同一个校验入口，不给「绕开冷却的旁路」。
+
 ---
 
 ## 6. 状态持久化
@@ -508,6 +591,13 @@ MCP 的 `ssh_connect` / `ssh_disconnect` 复用同一张会话表：
   退格、`Ctrl+C`/`Ctrl+U`，遇到转义序列（方向键）忽略该行。
   这是「尽力而为」的能力，涉及密码等敏感输入时建议在设置里关闭。
 
+### 6.3 软件锁：配置与口令分开放
+
+`config.json` 里只有 `lock: { enabled, idleMinutes, shortcut }`——三个开关与偏好，
+没有口令。解锁口令以加盐哈希进系统密钥环（账号名 `app-lock`），**不落任何一个 JSON**。
+`idleMinutes` 只是「多少分钟后算闲置」的数字，真正的计时在前端；
+它不写 `ui.json`，因为它是安全策略而不是界面偏好，跟着配置走、可以随配置一起备份迁移。
+
 ---
 
 ## 7. 快捷键
@@ -524,12 +614,18 @@ MCP 的 `ssh_connect` / `ssh_disconnect` 复用同一张会话表：
 | `Ctrl/Cmd + Shift + B` | 显示/隐藏主机窗格 |
 | `Ctrl/Cmd + Shift + J` | 显示/隐藏历史命令窗格 |
 | `Ctrl/Cmd + Shift + K` | 显示/隐藏常用命令窗格 |
+| `Ctrl + Alt + L`（可自定义） | 立即加锁 |
 | `Ctrl/Cmd + Enter` | 命令执行页执行 |
 | `Esc` | 关闭菜单/弹窗、关闭查找条、清空搜索框 |
 
 快捷键在捕获阶段处理并 `preventDefault`，避免被 xterm 当作终端输入吞掉。
 `Ctrl+K` / `Ctrl+F` 因此会盖掉 readline 的同名绑定——这是「找东西」优先于「编辑当前行」的有意取舍，
 菜单项与快捷键说明表里都写明了，用户能预期。
+
+加锁快捷键是唯一可配置的一项，所以它排在上面那些固定组合**之前**匹配，
+并且显式要求「至少一个非 Shift 的修饰键」——否则 `Shift+L` 这种正常打字就会被当成快捷键。
+录制时 `lock.ts::captureShortcut()` 会把外壳的全局处理器整段让路（`isCapturingShortcut()`），
+不然用户想把 `Ctrl+Shift+T` 绑成加锁键，会先把新标签打开。
 
 ---
 

@@ -218,8 +218,11 @@ export class Workspace {
   /** 按主机开会话的回调由 main 注入（重连、空状态快捷键都走这条） */
   onOpenHost: ((host: Host) => void) | null = null;
 
-  /** 分屏时按主机再开一个独立会话，返回会话 id；main 注入，避免 workspace 直接建连接 */
-  onCreateSessionFor: ((hostId: string) => string | null) | null = null;
+  /**
+   * 分屏时按主机再开一个独立会话，返回会话 id；main 注入，避免 workspace 直接建连接。
+   * 是异步的：没记住口令的主机要先让用户输入，取消时返回 null。
+   */
+  onCreateSessionFor: ((hostId: string) => Promise<string | null>) | null = null;
 
   requestNewSession(): void {
     this.onNewSession?.();
@@ -339,7 +342,7 @@ export class Workspace {
    * 把当前标签拆成两屏：新开一条独立 SSH 会话（不是复制终端），
    * 两边各自跑自己的命令，标签位只多出一半宽度，不多一个标签。
    */
-  splitActive(dir: SplitDir): void {
+  async splitActive(dir: SplitDir): Promise<void> {
     const tab = this.activeTab();
     if (!tab || tab.kind !== "term") {
       toast("先切到一个终端标签再分屏");
@@ -355,13 +358,17 @@ export class Workspace {
       toast("当前会话未连接，先重连再分屏", true);
       return;
     }
-    const freshId = this.onCreateSessionFor?.(record.hostId);
-    if (!freshId) {
-      toast("主机已被删除，无法分屏", true);
+    // 这里可能要弹口令框，await 期间用户仍能切标签 / 关标签，所以回来后重新取
+    const freshId = await this.onCreateSessionFor?.(record.hostId);
+    if (!freshId) return;
+    const live = this.findTab(tab.key);
+    if (live?.kind !== "term" || live.sessionIds.length >= 2) {
+      // 原标签已经不在了（或被别人拆过），新会话没地方挂，关掉它别留幽灵会话
+      void this.sessions.close(freshId);
       return;
     }
-    tab.sessionIds.push(freshId);
-    tab.split = dir;
+    live.sessionIds.push(freshId);
+    live.split = dir;
     this.render();
     this.mountActiveTab();
     this.emit();
@@ -444,11 +451,9 @@ export class Workspace {
       return;
     }
     if (tab.sessionIds.length > 1) {
-      const freshId = this.onCreateSessionFor?.(host.id);
-      if (!freshId) {
-        toast("主机已被删除", true);
-        return;
-      }
+      const freshId = await this.onCreateSessionFor?.(host.id);
+      // null：用户取消了口令输入（主机被删的情况 main 会自己提示），保持现状
+      if (!freshId) return;
       tab.sessionIds = tab.sessionIds.map((id) => (id === target ? freshId : id));
       await this.sessions.close(target);
       this.render();

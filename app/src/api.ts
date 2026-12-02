@@ -2,7 +2,25 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type AuthKind = "password" | "key";
-export type WritePolicy = "confirm" | "allow" | "deny";
+
+/** MCP 写操作审批等级 */
+export type PermissionLevel = "askAll" | "askBlacklist" | "allowAll";
+/** 某一级是继承上级，还是单独配置 */
+export type PermissionMode = "inherit" | "custom";
+
+export interface PermissionRule {
+  mode: PermissionMode;
+  level: PermissionLevel;
+}
+
+export interface Permissions {
+  /** 全局级：没有上级，必须是具体等级 */
+  global: PermissionLevel;
+  /** 分组级：只记录单独配置过的分组 */
+  groups: Record<string, PermissionRule>;
+  /** 「仅黑名单命令需审批」档使用的黑名单 */
+  blacklist: string[];
+}
 
 export interface Host {
   id: string;
@@ -16,14 +34,56 @@ export interface Host {
   tags: string[];
   note: string;
   connectTimeoutMs: number;
+  /** 主机级 MCP 权限：默认继承所属分组 */
+  permission: PermissionRule;
+  /** 是否记住用户名和口令。false：口令不落密钥环，每次连接都要重新输入 */
+  rememberCredentials: boolean;
   hasPassword: boolean;
 }
 
 export interface Settings {
-  writePolicy: WritePolicy;
+  permissions: Permissions;
   execTimeoutMs: number;
   connectTimeoutMs: number;
-  mcp: { enabled: boolean; port: number; token: string };
+  mcp: {
+    /** 本次运行是否在监听 */
+    enabled: boolean;
+    /** 随软件启动自动监听（持久化） */
+    autoStart: boolean;
+    port: number;
+    token: string;
+  };
+  lock: LockSettings;
+}
+
+/** 软件锁配置（口令本身只在系统密钥环里，不在这份配置中） */
+export interface LockSettings {
+  enabled: boolean;
+  /** 空闲多少分钟后自动加锁；0 = 不启用 */
+  idleMinutes: number;
+  /** 立即加锁的快捷键，空串表示不设 */
+  shortcut: string;
+}
+
+/** 软件锁的运行时视图：配置 + 此刻锁没锁 + 试错冷却 */
+export interface LockState extends LockSettings {
+  locked: boolean;
+  /** 是否已设置解锁密码 */
+  hasPassword: boolean;
+  /** 本次运行连续输错次数 */
+  failures: number;
+  /** 还要等多少秒才能再试 */
+  cooldownSecs: number;
+}
+
+/** 开机自启的系统登记状态：读的是系统侧真实值，不来自 config.json */
+export interface StartupState {
+  /** 已登记且指向当前这个可执行文件 */
+  enabled: boolean;
+  /** 当前平台是否有可用的自启入口 */
+  supported: boolean;
+  /** 系统里已登记的可执行文件路径；空串表示没有登记 */
+  target: string;
 }
 
 export interface ExecResult {
@@ -53,7 +113,10 @@ export interface TunnelInfo {
 }
 
 export interface McpStatus {
+  /** 当前是否在监听 */
   enabled: boolean;
+  /** 是否随软件启动自动监听 */
+  autoStart: boolean;
   port: number;
   token: string;
   url: string;
@@ -71,6 +134,8 @@ export interface SessionInfo {
   kind: "shell" | "session" | string;
   status: SessionStatus;
   since: string;
+  /** 后端申请 pty 时使用的 TERM，决定终端配色档位；老后端可能没有 */
+  term?: string;
   message: string;
 }
 
@@ -101,13 +166,16 @@ export interface AppInfo {
   version: string;
   dataDir: string;
   logPath: string;
-  writePolicy: WritePolicy;
+  /** 全局级权限等级 */
+  permission: PermissionLevel;
 }
 
 export interface ConfirmRequest {
   id: string;
   tool: string;
   summary: string;
+  /** 触发审批的等级，用于在弹窗里说明依据 */
+  level?: PermissionLevel;
 }
 
 export const api = {
@@ -115,10 +183,30 @@ export const api = {
   saveHost: (host: Host, password?: string) =>
     invoke<Host>("save_host", { host, password: password ?? null }),
   deleteHost: (hostId: string) => invoke<void>("delete_host", { hostId }),
+  /** 临时记下口令（只在本进程内存里，不写密钥环） */
+  unlockHost: (hostId: string, password: string) =>
+    invoke<void>("unlock_host", { hostId, password }),
   testConnection: (hostId: string) => invoke<number>("test_connection", { hostId }),
 
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
+
+  lockState: () => invoke<LockState>("lock_state"),
+  /** 首次设置传 current = null；改密码要先过当前密码 */
+  lockSetPassword: (current: string | null, next: string) =>
+    invoke<LockState>("lock_set_password", { current, next }),
+  /** 启用不需要密码（启用前必须已设置）；关闭要把当前密码带上 */
+  lockSetEnabled: (enabled: boolean, password?: string) =>
+    invoke<LockState>("lock_set_enabled", { enabled, password: password ?? null }),
+  lockSetIdle: (minutes: number) => invoke<LockState>("lock_set_idle", { minutes }),
+  lockSetShortcut: (shortcut: string) => invoke<LockState>("lock_set_shortcut", { shortcut }),
+  lockNow: () => invoke<LockState>("lock_now"),
+  lockUnlock: (password: string) => invoke<LockState>("lock_unlock", { password }),
+
+  /** 开机自启：读系统里真实的登记项 */
+  startupState: () => invoke<StartupState>("startup_state"),
+  /** 打开 / 关闭开机自启，返回操作后的真实状态 */
+  startupSet: (enabled: boolean) => invoke<StartupState>("startup_set", { enabled }),
 
   shellOpen: (hostId: string, cols: number, rows: number, sessionId: string, title?: string) =>
     invoke<SessionInfo>("shell_open", { hostId, cols, rows, sessionId, title: title ?? null }),
@@ -183,9 +271,13 @@ export const api = {
   mcpStatus: () => invoke<McpStatus>("mcp_status"),
   mcpStart: () => invoke<McpStatus>("mcp_start"),
   mcpStop: () => invoke<void>("mcp_stop"),
+  mcpSetAutostart: (enabled: boolean) => invoke<McpStatus>("mcp_set_autostart", { enabled }),
   mcpConfig: () => invoke<string>("mcp_config"),
   mcpConfirm: (id: string, allow: boolean) =>
     invoke<void>("mcp_confirm", { id, allow }),
+
+  /** 黑名单出厂值（设置页「恢复默认」） */
+  permissionDefaults: () => invoke<string[]>("permission_defaults"),
 
   appInfo: () => invoke<AppInfo>("app_info"),
 };

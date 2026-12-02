@@ -1,6 +1,8 @@
 /** 通用 UI 工具：提示、转义、图标、弹层、对话框。 */
 
 export function toast(message: string, isError = false): void {
+  // 提示条固定在右下角，同时存在多条会互相压住，只保留最新一条
+  document.querySelectorAll(".toast").forEach((node) => node.remove());
   const node = document.createElement("div");
   node.className = `toast${isError ? " err" : ""}`;
   node.textContent = message;
@@ -88,12 +90,79 @@ const ICONS: Record<string, string> = {
   refresh: '<path d="M15.4 10a5.4 5.4 0 1 1-1.7-3.9"/><path d="M15.6 4.2v2.8h-2.8"/>',
   clear: '<path d="M4.6 6.2h10.8M8 6.2V4.6h4v1.6M6.2 6.2l.7 9h6.2l.7-9"/>',
   check: '<path d="M4.8 10.6l3.2 3.2 7.2-7.6"/>',
+  eye: '<path d="M2.6 10S5.3 5.6 10 5.6 17.4 10 17.4 10 14.7 14.4 10 14.4 2.6 10 2.6 10z"/><circle cx="10" cy="10" r="2.2"/>',
+  lock: '<rect x="4.4" y="8.8" width="11.2" height="7.6" rx="1.6"/><path d="M6.9 8.8V6.9a3.1 3.1 0 0 1 6.2 0v1.9"/>',
+  eyeOff:
+    '<path d="M4.4 4.4l11.2 11.2"/><path d="M8.3 6.2A8.2 8.2 0 0 1 10 6c4.7 0 7.4 4 7.4 4a14 14 0 0 1-3.1 3.2M6.6 7.3A14.3 14.3 0 0 0 2.6 10s2.7 4 7.4 4c.9 0 1.7-.2 2.4-.4"/>',
   dot: '<circle cx="10" cy="10" r="3.2"/>',
 };
 
 export function icon(name: keyof typeof ICONS | string, size = 14): string {
   const path = ICONS[name] ?? ICONS.dot;
   return `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+}
+
+/* ------------------------------------------------------------------ 口令输入 */
+
+/**
+ * 口令输入框 + 明文/密文切换按钮。
+ *
+ * 用 button 而不是纯图标 span：键盘可聚焦、可读屏，也不会把点击转给 label
+ * 触发「聚焦输入框」的副作用。切换后光标会留在原位置（见 bindSecretToggles）。
+ */
+export function secretInputHtml(options: {
+  id: string;
+  label: string;
+  value?: string;
+  placeholder?: string;
+  hint?: string;
+  autocomplete?: string;
+}): string {
+  return `
+    <div class="field">
+      <label class="field-label" for="${options.id}">${escapeHtml(options.label)}</label>
+      <div class="secret-input">
+        <input
+          id="${options.id}"
+          type="password"
+          value="${escapeHtml(options.value ?? "")}"
+          placeholder="${escapeHtml(options.placeholder ?? "")}"
+          autocomplete="${options.autocomplete ?? "new-password"}"
+        />
+        <button type="button" class="icon-btn" data-secret-toggle
+          title="显示口令" aria-label="显示口令" aria-pressed="false">${icon("eye", 14)}</button>
+      </div>
+      ${options.hint ? `<div class="field-hint" data-hint>${escapeHtml(options.hint)}</div>` : `<div class="field-hint" data-hint hidden></div>`}
+    </div>`;
+}
+
+/**
+ * 给 `[data-secret-toggle]` 绑定「切换明文 / 密文」。
+ *
+ * 只认按钮所在 `.secret-input` 里的 input，多个口令框互不干扰；
+ * 切换后把光标放回末尾，避免用户接着打字时又从头开始。
+ */
+export function bindSecretToggles(root: ParentNode): void {
+  root.querySelectorAll<HTMLButtonElement>("[data-secret-toggle]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const input = button.parentElement?.querySelector("input");
+      if (!input) return;
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      const label = show ? "隐藏口令" : "显示口令";
+      button.innerHTML = icon(show ? "eyeOff" : "eye", 14);
+      button.title = label;
+      button.setAttribute("aria-label", label);
+      button.setAttribute("aria-pressed", String(show));
+      input.focus();
+      const end = input.value.length;
+      try {
+        input.setSelectionRange(end, end);
+      } catch {
+        /* 非文本类型没有 selection */
+      }
+    });
+  });
 }
 
 /* ------------------------------------------------------------------ 弹层 */
@@ -192,7 +261,16 @@ interface DialogAction {
 export function dialog(options: {
   title: string;
   body?: string;
-  fields?: Array<{ id: string; label?: string; value?: string; placeholder?: string; multiline?: boolean; hint?: string }>;
+  fields?: Array<{
+    id: string;
+    label?: string;
+    value?: string;
+    placeholder?: string;
+    multiline?: boolean;
+    hint?: string;
+    /** 口令类字段：渲染成密码框，不要明文显示在屏幕上 */
+    secret?: boolean;
+  }>;
   actions: DialogAction[];
 }): Promise<{ action: string; values: Record<string, string> } | null> {
   return new Promise((resolve) => {
@@ -202,7 +280,9 @@ export function dialog(options: {
       .map((f) => {
         const input = f.multiline
           ? `<textarea data-field="${f.id}" rows="4" placeholder="${escapeHtml(f.placeholder ?? "")}">${escapeHtml(f.value ?? "")}</textarea>`
-          : `<input data-field="${f.id}" value="${escapeHtml(f.value ?? "")}" placeholder="${escapeHtml(f.placeholder ?? "")}" />`;
+          : `<input data-field="${f.id}"${f.secret ? ' type="password" autocomplete="new-password"' : ""} value="${escapeHtml(
+              f.value ?? "",
+            )}" placeholder="${escapeHtml(f.placeholder ?? "")}" />`;
         return `<label class="field">${f.label ? `<span>${escapeHtml(f.label)}</span>` : ""}${input}${
           f.hint ? `<span class="field-hint">${escapeHtml(f.hint)}</span>` : ""
         }</label>`;

@@ -25,7 +25,7 @@ import {
 } from "./api";
 import { getPrefs } from "./prefs";
 import { pushHistory } from "./stores/history";
-import { resolveTheme, terminalTheme } from "./theme";
+import { detectTerminal, resolveTheme, terminalTheme, type TerminalProfile } from "./theme";
 import { dialog, errorText, escapeHtml, toast } from "./ui";
 
 const FONT_FAMILY = 'ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace';
@@ -37,6 +37,8 @@ interface TermEntry {
   fit: FitAddon;
   search: SearchAddon;
   tracker: LineTracker;
+  /** 后端协商到的终端类型决定的配色档位，连上之后以 SessionInfo.term 为准 */
+  profile: TerminalProfile;
   /** 断开提示只写一次 */
   notified: boolean;
 }
@@ -89,6 +91,21 @@ function countPasteLines(text: string): number {
   const normalized = text.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
   if (!normalized.trim()) return 0;
   return normalized.split("\n").length;
+}
+
+/**
+ * 按新的终端档位换配色。
+ *
+ * 档位没变（同一会话重连、TERM 相同）就不动 options.theme：
+ * 每次赋值都会让 xterm 重建颜色缓存并整屏重绘，没必要。
+ */
+function applyProfile(entry: TermEntry, next: TerminalProfile): void {
+  if (entry.profile.depth === next.depth && entry.profile.safe === next.safe) {
+    entry.profile = next;
+    return;
+  }
+  entry.profile = next;
+  entry.term.options.theme = terminalTheme(resolveTheme(getPrefs().theme), next);
 }
 
 export class Sessions {
@@ -199,6 +216,10 @@ export class Sessions {
     return true;
   }
 
+  /**
+   * 直接建会话并连接。注意：绕过了 main.ts 的口令询问，
+   * 界面上开会话请走 `main.ts::openSession`（它会先 requestCredentials）。
+   */
   async open(host: Host): Promise<string> {
     const id = this.create(host);
     await this.connect(id, host);
@@ -227,17 +248,28 @@ export class Sessions {
     return id;
   }
 
-  async connect(id: string, host: Host): Promise<void> {
+  /**
+   * 连远端。返回 null 表示成功，否则返回失败原因（供调用方判断是否该重问口令）。
+   * 同一条会话允许在断开后再次 connect（会话 id 不变，终端缓冲区保留）。
+   */
+  async connect(id: string, host: Host): Promise<string | null> {
     const record = this.records.get(id);
     const entry = this.terms.get(id);
-    if (!record || !entry) return;
+    if (!record || !entry) return "会话不存在";
+    // 重连（口令重试）时也要能再打印一次断开原因
+    entry.notified = false;
     try {
       const info = await api.shellOpen(host.id, entry.term.cols, entry.term.rows, id, record.title);
+      // 后端把实际申请的 TERM 回传了，颜色档位以它为准（新建终端时只能按默认值先上一套）
+      if (this.terms.get(id) === entry) applyProfile(entry, detectTerminal(info.term));
       const merged = { ...record, ...info, title: record.title };
       this.records.set(id, merged);
       this.emit();
+      return null;
     } catch (error) {
-      this.markClosed(id, errorText(error));
+      const message = errorText(error);
+      this.markClosed(id, message);
+      return message;
     }
   }
 
@@ -286,8 +318,10 @@ export class Sessions {
   }
 
   applyTheme(): void {
-    const palette = terminalTheme(resolveTheme(getPrefs().theme));
-    for (const entry of this.terms.values()) entry.term.options.theme = palette;
+    const theme = resolveTheme(getPrefs().theme);
+    for (const entry of this.terms.values()) {
+      entry.term.options.theme = terminalTheme(theme, entry.profile);
+    }
   }
 
   /** 字号变更后统一应用并重排（会话不断开，后端 reshell 也不需要） */
@@ -338,13 +372,17 @@ export class Sessions {
     el.className = "term-item";
     el.dataset.session = id;
 
+    // 终端实例建在前、shell_open 在后，此刻还不知道本次协商的 TERM，
+    // 先按本应用声明的默认类型上色；连上后 applyProfile 会按实际情况修正。
+    const profile = detectTerminal(null);
+
     const term = new Terminal({
       fontFamily: FONT_FAMILY,
       fontSize: getPrefs().termFontSize,
       lineHeight: 1.24,
       cursorBlink: true,
       scrollback: 10000,
-      theme: terminalTheme(resolveTheme(getPrefs().theme)),
+      theme: terminalTheme(resolveTheme(getPrefs().theme), profile),
       // 查找高亮用的是 decoration（xterm 里仍标记为 proposed），
       // 这个开关只影响我们自己创建实例的行为，不放宽任何外部输入
       allowProposedApi: true,
@@ -363,6 +401,7 @@ export class Sessions {
       fit,
       search,
       tracker: new LineTracker(),
+      profile,
       notified: false,
     };
     this.terms.set(id, entry);

@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::error::{AppError, AppResult};
 use crate::model::{HistoryEntry, Host, RuntimeInfo, Settings, Snippet};
 use crate::paths;
-use crate::{log_error, log_info};
+use crate::{log_error, log_info, log_warn};
 
 /// 原子写：先写 .tmp 再替换，避免半截文件
 fn write_atomic(path: &Path, content: &str) -> AppResult<()> {
@@ -67,16 +67,81 @@ pub fn load_settings() -> Settings {
     if !path.exists() {
         return Settings::default();
     }
-    match fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str::<Settings>(&raw).unwrap_or_else(|e| {
-            log_error!("config.json 解析失败（{e}），使用默认配置");
-            Settings::default()
-        }),
+    let raw = match fs::read_to_string(&path) {
+        Ok(v) => v,
         Err(e) => {
             log_error!("读取 config.json 失败: {e}");
-            Settings::default()
+            return Settings::default();
+        }
+    };
+    let value: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            log_error!("config.json 解析失败（{e}），使用默认配置");
+            return Settings::default();
+        }
+    };
+
+    let (settings, migrated) = migrate_settings(value);
+    if migrated {
+        match save_settings(&settings) {
+            Ok(()) => log_info!("config.json 已升级为权限分级格式"),
+            Err(e) => log_warn!("config.json 回写失败: {e}"),
         }
     }
+    settings
+}
+
+/// 旧配置迁移。
+///
+/// 1. `writePolicy: confirm|allow|deny` → `permissions.global: askAll|allowAll|askAll`。
+///    `deny`（一律拒绝）并入「所有命令均需审批」——同样不会被静默放行，只是从硬拒变成
+///    需要用户当场点一下，语义更贴近新的三档模型。
+/// 2. 缺少 `mcp.autoStart` 时沿用 `mcp.enabled`，保留老版本「上次在跑就自启」的行为。
+///
+/// 字段本身不合法时只返回默认值且**不回写**，避免把用户的原文件覆盖掉。
+fn migrate_settings(mut value: Value) -> (Settings, bool) {
+    let mut migrated = false;
+
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(legacy) = obj.remove("writePolicy") {
+            migrated = true;
+            let level = match legacy.as_str().unwrap_or("confirm") {
+                "allow" => "allowAll",
+                "deny" => {
+                    log_warn!("旧配置 writePolicy=deny 已迁移为「所有命令均需审批」");
+                    "askAll"
+                }
+                _ => "askAll",
+            };
+            if obj.get("permissions").is_none() {
+                obj.insert(
+                    "permissions".to_string(),
+                    serde_json::json!({ "global": level }),
+                );
+            }
+        }
+    }
+
+    let has_auto_start = value.pointer("/mcp/autoStart").is_some();
+    let enabled = value
+        .pointer("/mcp/enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut settings: Settings = match serde_json::from_value(value) {
+        Ok(v) => v,
+        Err(e) => {
+            log_error!("config.json 字段不合法（{e}），使用默认配置且不回写");
+            return (Settings::default(), false);
+        }
+    };
+
+    if !has_auto_start {
+        settings.mcp.auto_start = enabled;
+        migrated = true;
+    }
+    (settings, migrated)
 }
 
 pub fn save_settings(settings: &Settings) -> AppResult<()> {

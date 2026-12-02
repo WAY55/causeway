@@ -9,20 +9,32 @@ MCP（Model Context Protocol）服务，供 opencode 等 AI 客户端调用。
 ## 功能
 
 - 主机管理：新增/编辑/删除、分组、标签、备注、连接超时；口令存系统密钥环，**不落盘**。
+  新建/编辑主机与连接前的口令弹窗都可切换口令明文，并可勾选「记住用户名和密码」——
+  不勾选时口令不保存，每次连接该主机都要重新输入。
+- SSH：libssh2 走 OpenSSL 后端，密钥交换支持 curve25519 / ecdh-sha2-nistp* / dh-group14/16/18，
+  主机密钥与用户密钥支持 ed25519 / ECDSA / RSA（rsa-sha2-256/512），
+  会话加密支持 chacha20-poly1305、AES-GCM 与 AES-CTR。
 - 终端：远端 PTY（`xterm-256color`），xterm.js 渲染，支持滚动、复制粘贴、窗口尺寸同步。
 - 命令：一次性非交互执行，展示 stdout/stderr、退出码、耗时、超时与截断标记。
 - SFTP：目录浏览、上传、下载、新建目录、递归删除。
 - 隧道：本地端口转发（`127.0.0.1:本地 -> 目标主机:端口`），每个连接独立 SSH 通道。
-- MCP 服务：随界面启动的内置 HTTP 服务（Streamable HTTP），默认 `http://127.0.0.1:39217/mcp`；
-  在「设置」页勾选启用、设置端口并保存，关闭窗口即停止。
-- 写操作确认：MCP 触发的增删改、执行命令、传文件等按策略在窗口内弹窗确认。
+- 软件锁：**默认关闭**。设好解锁密码后可开启，支持「空闲 N 分钟自动加锁」（可设为不启用）
+  与自定义快捷键立即加锁（默认 `Ctrl+Alt+L`，另有状态栏按钮与工具菜单入口）。
+  锁定时整窗遮罩、键盘焦点不再进入界面，SSH 会话 / 隧道 / MCP 监听保持运行，解锁后原样继续；
+  锁定期间 MCP 工具调用一并被拒。解锁密码只存加盐哈希进系统密钥环，不落盘。
+- MCP 服务：内置 HTTP 服务（Streamable HTTP），默认 `http://127.0.0.1:39217/mcp`；
+  可勾选「随 Causeway 启动时自动开放监听」，该开关持久化保存，下次启动按它拉起。
+- 写操作审批：三档等级（所有命令均需审批 / 仅黑名单命令需审批 / 无需审批），
+  支持全局 → 分组 → 主机三级配置，每级可「继承上级」或「单独配置」。
+  设置页里等级是三选一卡片、分组/主机是可编辑的表格行（主机行点开即改），黑名单是 chip 列表；
+  改动有「有未保存的改动」提示，`Ctrl+S` 保存或点「放弃改动」还原。
 
 ## 环境要求
 
 | 平台 | 依赖 |
 | --- | --- |
 | 通用 | Rust 1.77+、Node 20+ |
-| Windows | MSVC 生成工具（含 Windows SDK），或 `stable-x86_64-pc-windows-gnu` + MinGW binutils/gcc；WebView2 运行时（Win11 自带） |
+| Windows | Windows 10 及以上（WebView2 运行时，Win11 自带）；MSVC 生成工具（含 Windows SDK），或 `stable-x86_64-pc-windows-gnu` + MinGW binutils/gcc |
 | macOS | Xcode Command Line Tools |
 | Linux | `libwebkit2gtk-4.1-dev`、`libssl-dev`、`libayatana-appindicator3-dev` |
 
@@ -31,6 +43,7 @@ MCP（Model Context Protocol）服务，供 opencode 等 AI 客户端调用。
 ```powershell
 cd app
 npm install
+.\scripts\fetch-openssl.ps1   # 仅 Windows、仅首次：准备 libssh2 用的 OpenSSL 静态库（不入库）
 
 .\build.ps1              # 只出 causeway.exe
 .\build.ps1 -Bundle      # 出 exe + NSIS 安装程序
@@ -67,13 +80,17 @@ npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
 
 | 文件 | 说明 |
 | --- | --- |
-| `hosts.json` | 主机清单，**不含口令** |
+| `hosts.json` | 主机清单，**不含口令**；含每台主机的 MCP 权限（默认继承分组）与「是否记住口令」 |
 | `known_hosts` | `host:port sha256:<hex>`，TOFU，不一致即拒绝 |
-| `config.json` | 写策略、超时、MCP 开关/端口/令牌 |
+| `config.json` | 权限（全局等级 / 分组配置 / 黑名单）、超时、MCP 自启开关/端口/令牌 |
 | `runtime.json` | 运行期注册信息（端口、令牌、PID） |
 | `logs/causeway.log` | 运行日志 |
 
 口令存于系统密钥环（服务名 `cn.causeway.desktop`），卸载应用不会自动清除。
+
+> 配置迁移：旧版 `config.json` 里的 `writePolicy` 会在首次启动时自动改写为新结构——
+> `confirm` → `askAll`、`allow` → `allowAll`、`deny` → `askAll`（从硬拒改为当场审批）；
+> 缺少 `mcp.autoStart` 时沿用旧的 `mcp.enabled`，保持「上次在跑就自启」的老行为。
 
 ## 接入 opencode
 
@@ -95,7 +112,8 @@ npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
 }
 ```
 
-先勾选「启用 MCP 服务」并保存，再重启 opencode；可用 `opencode mcp list` 确认连接成功。
+先打开「随 Causeway 启动时自动开放监听」（或当场点「启动」）并保存，再重启 opencode；
+可用 `opencode mcp list` 确认连接成功。
 
 > 会话兼容性：服务端返回 `Mcp-Session-Id`，但每个请求都是无状态的。客户端在程序重启后
 > 沿用旧会话号也照常处理，并在响应头换发新会话号让客户端自愈。
@@ -105,13 +123,27 @@ npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
 - 读取：`ssh_list_hosts`、`ssh_get_host`、`ssh_test_connection`、`ssh_list_sessions`、`ssh_sftp_list`、`ssh_sftp_read`、`ssh_tunnel_list`、`ssh_get_settings`
 - 写入：`ssh_add_host`、`ssh_update_host`、`ssh_delete_host`、`ssh_connect`、`ssh_disconnect`、`ssh_exec`、`ssh_sftp_upload`、`ssh_sftp_download`、`ssh_sftp_write`、`ssh_sftp_mkdir`、`ssh_sftp_delete`、`ssh_tunnel_start`、`ssh_tunnel_stop`
 
-写入类工具受 `write_policy` 约束：`confirm`（默认，弹窗）、`allow`（直接执行）、`deny`（只读）。
+写入类工具受审批等级约束，三档含义：
+
+| 等级 | 行为 |
+| --- | --- |
+| `askAll` 所有命令均需审批 | 任何写操作都弹窗，120 秒未处理自动拒绝（默认） |
+| `askBlacklist` 仅黑名单命令需审批 | `ssh_exec` 命中黑名单、删除远端文件/目录、删除主机需审批，其余直接执行 |
+| `allowAll` 无需审批 | 全部直接执行 |
+
+粒度是**全局 → 分组 → 主机**，每一级可选「继承上级」或「单独配置」，判定取最近的一级
+（主机 > 分组 > 全局）。黑名单按命令名做词匹配，能穿透 `sudo`、`bash -c`、`$( )` 等写法；
+含空格的条目（如 `rm -rf /`）按子串匹配。SFTP 写入、隧道、连接/断开在 `askBlacklist` 下不弹窗。
 
 ## 安全模型
 
 - 口令只进系统密钥环；`hosts.json` 中仅保留 `hasPassword` 标志。
+- 选「不记住用户名和密码」的主机不写密钥环，`hasPassword=false`，每次连接重新询问；
+  本次运行内临时输入的口令只留在内存（`AppState.unlocked`），供该连接派生的
+  SFTP / 命令 / 隧道复用，退出即失效。
 - `known_hosts` 无法解析时拒绝连接（fail-closed）；主机密钥不匹配立即中止。
 - MCP 仅监听 `127.0.0.1`，Bearer 令牌鉴权，拒绝非本机 `Origin`，不支持 SSE。
+- 写操作默认「所有命令均需审批」；AI 无法通过 MCP 修改主机权限（`ssh_update_host` 不接收该字段）。
 - 主机清单损坏时隔离为 `hosts.json.corrupt-<时间>` 并拒绝覆盖。
 - 递归删除拒绝根路径。
 
@@ -147,8 +179,9 @@ app/
   src-tauri/
     src/
       lib.rs              启动、状态注入、命令注册
-      commands.rs         前端可调用的 29 个命令
+      commands.rs         前端可调用的命令
       paths.rs model.rs store.rs secret.rs log.rs error.rs state.rs
+      perm.rs             权限等级 / 三级继承 / 命令黑名单（含单测）
       ssh/conn.rs         连接、known_hosts、认证
       ssh/svc.rs          终端、命令、SFTP、隧道
       mcp/{server,tools,protocol,confirm}.rs

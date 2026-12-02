@@ -1,0 +1,23 @@
+# libssh2 的加密后端选择 —— 决定能跟哪些服务器握手。
+#
+# 背景：libssh2-sys 在 Windows 上默认定义 LIBSSH2_WINCNG，改用系统 CNG 加密后端。
+# CNG 后端不支持 ed25519（LIBSSH2_ED25519 = 0），ECDSA 也默认关闭，于是客户端：
+#   · 只能提供 diffie-hellman-* 密钥交换 —— OpenSSH 9.9+ 默认已不再提供有限域 DH，
+#     握手直接失败 [Session(-5)] Unable to exchange encryption keys；
+#   · 既不支持 curve25519-sha256，也不支持 ssh-ed25519 主机密钥 / 用户密钥。
+#
+# 打开 openssl-on-win32（见 src-tauri/Cargo.toml 的 target 依赖）后，libssh2 改用
+# OpenSSL 后端，KEX / 主机密钥 / 会话加密全部补齐：
+#   kex     curve25519-sha256、ecdh-sha2-nistp256/384/521、dh-group14/16/18、gex
+#   hostkey ssh-ed25519、ecdsa-sha2-nistp*、rsa-sha2-256/512、ssh-rsa
+#   cipher  chacha20-poly1305、aes-gcm、aes-ctr、3des
+#   mac     hmac-sha2-256/512(-etm)、hmac-sha1
+#
+# OpenSSL 本身由 `scripts/fetch-openssl.ps1` 放到 app/vendor/openssl（不入库），
+# 这里用相对路径指过去；已经有自己的 OpenSSL 时，设环境变量 OPENSSL_DIR 即可覆盖。
+[env]
+OPENSSL_STATIC = "1"
+# 只有 Windows 目标需要（macOS/Linux 走系统 OpenSSL + pkg-config）。cargo 的 [env]
+# 没有 per-target 写法，所以其他平台也会被设置：在那些机器上删掉这行，或在 shell 里
+# 用 OPENSSL_DIR=/usr 覆盖（环境变量优先级高于这里的默认值）。
+OPENSSL_DIR = { value = "vendor/openssl", relative = true }

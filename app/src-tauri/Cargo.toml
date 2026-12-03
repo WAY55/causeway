@@ -1,6 +1,6 @@
 [package]
 name = "causeway"
-version = "1.0.2"
+version = "1.0.3"
 description = "Causeway — SSH 工作台"
 authors = ["Causeway"]
 edition = "2021"

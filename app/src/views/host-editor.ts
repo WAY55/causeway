@@ -25,6 +25,7 @@ const empty = (): Host => ({
   permission: { mode: "inherit", level: "askAll" },
   rememberCredentials: true,
   hasPassword: false,
+  production: false,
 });
 
 /**
@@ -95,6 +96,10 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
           <label class="field"><span>标签（逗号分隔）</span><input id="he-tags" value="${escapeHtml(host.tags.join(", "))}" /></label>
         </div>
         <label class="field"><span>备注</span><textarea id="he-note" rows="2">${escapeHtml(host.note)}</textarea></label>
+        <label class="check-row prod-row" id="he-prod-wrap">
+          <input type="checkbox" id="he-prod" />
+          <span>标记为生产环境<span class="prod-hint">终端右上角显示警示角标；MCP 连接时会提醒 AI 默认只读</span></span>
+        </label>
         <div class="grid-2">
           <label class="field">
             <span>MCP 权限</span>
@@ -139,6 +144,14 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
     const rememberWrap = q("he-remember-wrap");
     const pwHint = mask.querySelector<HTMLElement>("#he-pw-wrap [data-hint]")!;
     remember.checked = host.rememberCredentials;
+
+    /* -------------------------------------------------- 生产环境标注 */
+    const prodBox = q<HTMLInputElement>("he-prod");
+    const prodWrap = q("he-prod-wrap");
+    prodBox.checked = host.production;
+    const syncProd = () => prodWrap.classList.toggle("is-on", prodBox.checked);
+    prodBox.addEventListener("change", syncProd);
+    syncProd();
 
     /**
      * 说明文字跟着勾选走，用户不用猜「不记住」到底意味着什么：
@@ -336,6 +349,7 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
           level: permLevel.value as PermissionLevel,
         },
         rememberCredentials: remember.checked,
+        production: q<HTMLInputElement>("he-prod").checked,
       };
     };
 

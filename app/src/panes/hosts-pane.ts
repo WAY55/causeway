@@ -106,6 +106,11 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
                   ? `<span class="host-live" title="当前 ${open} 个在线会话"><i></i>${open}</span>`
                   : ""
               }
+              ${
+                host.production
+                  ? `<span class="host-prod" title="生产环境主机">生产</span>`
+                  : ""
+              }
               <div class="row-actions">
                 <button type="button" class="icon-btn" data-act="connect" title="新建会话">${icon("terminal", 14)}</button>
                 <button type="button" class="icon-btn" data-act="tools" title="工具 / 编辑">${icon("right", 13)}</button>

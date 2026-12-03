@@ -480,8 +480,8 @@ connect()
 
 MCP 的 `ssh_connect` / `ssh_disconnect` 复用同一张会话表：
 `ssh_connect` 只做连通性探测并登记一个 `status=open` 的会话记录，
-`ssh_disconnect` 会关闭该主机下的全部终端会话（`session::close_host`），
-删除主机同样会连带关闭会话，不会留下悬挂线程。
+`ssh_disconnect` 只关闭 MCP 自己登记的探测会话（`kind = "session"`），
+不碰用户在标签里开的终端（`kind = "shell"`）；删除主机才连带关闭该主机的全部会话。
 
 ### 5.7 主机编辑器与口令
 
@@ -511,7 +511,19 @@ MCP 的 `ssh_connect` / `ssh_disconnect` 复用同一张会话表：
 没有这一步，「记住的口令」一旦错了就只剩「去编辑主机里改」这一条隐蔽出路。
 相应地 `sessions.connect()` 会把失败原因作为返回值交出来，而不是自己吞掉。
 
-### 5.8 软件锁：锁界面，不锁会话
+### 5.8 生产环境标注
+
+主机的 `production` 标记是**提示**，不参与权限判定（审批仍由 `perm.rs` 的三级权限决定）：
+
+- **列表**：主机行名称右侧出现红色「生产」小签，和在线会话数并排但不抢宽度；
+- **终端**：`renderTermViews()` 按 `session.hostId` 现查主机列表，命中就在 `.term-slot`
+  右上角挂常驻角标（`pointer-events: none`，不挡终端点击与框选）。分屏角标随之左移让位，
+  查找条浮现时两者一起下移；主机 `hosts:changed` 后立即重算，不用重连；
+- **MCP**：`ssh_connect` 的返回体带 `productionWarning`，`ssh_exec` 与 SFTP 写操作
+  （上传 / 下载 / 写入 / 建目录 / 删除）同样附加该字段，提醒 AI「除非用户明确要求，否则只读」。
+  统一由 `attach_production_note()` 附加，只在结果是对象时生效，不改动原有字段结构。
+
+### 5.9 软件锁：锁界面，不锁会话
 
 软件锁是**界面门禁**，不是会话管理：锁定时 SSH 连接、端口转发、SFTP 句柄、终端缓冲区
 全部保留，解锁后回到锁之前的样子。它解决的是「离开工位时盖一层」，不是「退出登录」。

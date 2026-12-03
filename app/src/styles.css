@@ -988,6 +988,49 @@ body.resizing-row * {
   height: 18px;
 }
 
+/*
+ * 生产环境角标：常驻终端右上角，不随 hover 显隐。
+ * pointer-events: none —— 别让角标吃掉终端的点击与框选。
+ */
+.term-prod-badge {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--danger);
+  border-radius: 999px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  user-select: none;
+}
+
+.term-prod-badge[hidden] {
+  display: none;
+}
+
+.term-prod-badge .icon {
+  flex: none;
+}
+
+/* 分屏角标本来就在右上角，生产角标在时要让位，否则两个叠在一起 */
+.term-slot.is-prod .term-slot-head {
+  right: 88px;
+}
+
+/* 查找条浮在右上角时一起下移，和分屏角标保持同一档 */
+.stage-main.is-finding .term-prod-badge {
+  top: 40px;
+}
+
 .term-item {
   position: absolute;
   inset: 0;
@@ -1961,6 +2004,24 @@ body.pane-dragging * {
   background: currentColor;
 }
 
+/* 生产环境主机标记：列表里的小红签，和在线会话数并排但不抢宽度。
+ * 位置靠「贴住 row-actions（占位恒定）左边」来锁定：模板里必须先渲染 host-live
+ * 再渲染 host-prod，否则在线会话数会把红签往左挤，各行红签就错开了。 */
+.host-prod {
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: 15px;
+  padding: 0 5px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-xs);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
 .avatar {
   width: 22px;
   height: 22px;
@@ -2527,6 +2588,24 @@ body.pane-dragging * {
   flex: none;
   accent-color: var(--accent);
   cursor: pointer;
+}
+
+/* 生产环境标注：第二行小字说明，勾选后整行转为警示色 */
+.prod-hint {
+  display: block;
+  margin-top: 1px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.prod-row.is-on > span {
+  color: var(--danger);
+}
+
+.prod-row.is-on > span > .prod-hint {
+  color: var(--danger);
+  opacity: 0.75;
 }
 
 /* 带图标/按钮的字段不能用 label 包（点按钮会误触发聚焦），这里补一套 div 版式 */

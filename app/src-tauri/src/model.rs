@@ -70,6 +70,10 @@ pub struct Host {
     /// 是否已把口令写入系统密钥环（口令本身从不落 hosts.json）
     #[serde(default)]
     pub has_password: bool,
+    /// 生产环境标记。只是提示，不参与权限判定：
+    /// 终端右上角显示警示角标，MCP 连接/写操作时提醒 AI 默认只读。
+    #[serde(default)]
+    pub production: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

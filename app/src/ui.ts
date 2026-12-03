@@ -95,6 +95,7 @@ const ICONS: Record<string, string> = {
   eyeOff:
     '<path d="M4.4 4.4l11.2 11.2"/><path d="M8.3 6.2A8.2 8.2 0 0 1 10 6c4.7 0 7.4 4 7.4 4a14 14 0 0 1-3.1 3.2M6.6 7.3A14.3 14.3 0 0 0 2.6 10s2.7 4 7.4 4c.9 0 1.7-.2 2.4-.4"/>',
   dot: '<circle cx="10" cy="10" r="3.2"/>',
+  alert: '<path d="M10 3.4l7.2 12.8H2.8z"/><path d="M10 8.2v3.8M10 14.2h.01"/>',
 };
 
 export function icon(name: keyof typeof ICONS | string, size = 14): string {

@@ -39,6 +39,8 @@ export interface Host {
   /** 是否记住用户名和口令。false：口令不落密钥环，每次连接都要重新输入 */
   rememberCredentials: boolean;
   hasPassword: boolean;
+  /** 生产环境标记：终端显示警示角标，MCP 连接时提醒 AI 默认只读 */
+  production: boolean;
 }
 
 export interface Settings {

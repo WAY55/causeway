@@ -92,6 +92,8 @@ export class Workspace {
     // 否则首次启动（还没开过会话）时会看到一片空白卡片
     this.unsubscribeHosts = onBus("hosts", () => {
       if (!this.tabs.length) this.renderEmpty();
+      // 主机改了「生产环境」标记：已开的终端角标要跟着变
+      else this.renderTermViews();
     });
     this.render();
   }
@@ -679,6 +681,7 @@ export class Workspace {
           slot.className = "term-slot";
           slot.dataset.session = sessionId;
           slot.innerHTML = `
+            <div class="term-prod-badge" hidden>${icon("alert", 11)}<span>生产环境</span></div>
             <div class="term-slot-head" hidden>
               <span class="term-slot-index"></span>
               <button type="button" class="icon-btn" data-slot-close title="关闭这一屏">${icon("close", 11)}</button>
@@ -704,6 +707,12 @@ export class Workspace {
           slot.querySelector<HTMLElement>(".term-slot-index")!.textContent = `${index + 1}/${wanted.length}`;
         }
         slot.classList.toggle("is-focused", this.sessions.isActive(sessionId));
+
+        // 生产环境角标常驻右上角：按会话所属主机现查一次，主机改了标记也能同步
+        const record = this.sessions.get(sessionId);
+        const production = Boolean(record && this.isProductionHost(record.hostId));
+        slot.classList.toggle("is-prod", production);
+        slot.querySelector<HTMLElement>(".term-prod-badge")!.hidden = !production;
       });
     }
 
@@ -713,6 +722,11 @@ export class Workspace {
       view.remove();
       this.termViews.delete(key);
     }
+  }
+
+  /** 会话所属主机是否被标记为生产环境。每次现查主机列表，主机改完标记即时生效 */
+  private isProductionHost(hostId: string): boolean {
+    return this.getHosts().some((host) => host.id === hostId && host.production);
   }
 
   /** 活动标签自动滚进可见区（标签多到超出标签条时） */

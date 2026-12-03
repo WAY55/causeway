@@ -63,6 +63,7 @@ interface MockHost {
   permission: { mode: "inherit" | "custom"; level: "askAll" | "askBlacklist" | "allowAll" };
   rememberCredentials: boolean;
   hasPassword: boolean;
+  production: boolean;
 }
 
 interface MockState {
@@ -125,6 +126,7 @@ function seed(): MockState {
       permission: { mode: "inherit", level: "askAll" },
       rememberCredentials: true,
       hasPassword: true,
+      production: true,
     },
     {
       id: "h-db",
@@ -141,6 +143,7 @@ function seed(): MockState {
       permission: { mode: "custom", level: "askAll" },
       rememberCredentials: true,
       hasPassword: false,
+      production: true,
     },
     {
       id: "h-stage",
@@ -158,6 +161,7 @@ function seed(): MockState {
       // 演示「不记住口令」：每次连接都会弹窗要口令
       rememberCredentials: false,
       hasPassword: false,
+      production: false,
     },
     {
       id: "h-edge",
@@ -174,6 +178,7 @@ function seed(): MockState {
       permission: { mode: "custom", level: "askBlacklist" },
       rememberCredentials: true,
       hasPassword: false,
+      production: false,
     },
   ];
 
@@ -254,11 +259,12 @@ function load(): MockState {
     const raw = localStorage.getItem(STORAGE);
     if (!raw) return base;
     const saved = JSON.parse(raw) as Partial<MockState>;
-    // 旧版 localStorage 里没有 permission / rememberCredentials 字段，补默认值
+    // 旧版 localStorage 里没有 permission / rememberCredentials / production 字段，补默认值
     const hosts = (saved.hosts ?? base.hosts).map((host) => ({
       ...host,
       permission: host.permission ?? { mode: "inherit" as const, level: "askAll" as const },
       rememberCredentials: host.rememberCredentials ?? true,
+      production: host.production ?? false,
     }));
     return { ...base, ...saved, hosts, sessions: [] };
   } catch {

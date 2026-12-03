@@ -86,6 +86,29 @@ fn global_level(state: &Arc<AppState>) -> PermissionLevel {
     state.settings.lock().unwrap().permissions.global
 }
 
+/// 生产环境主机给 AI 的固定提醒。用户没明确要求时，AI 应当只读。
+const PRODUCTION_NOTICE: &str = "该主机已被标记为生产环境：除非用户明确要求，否则只做只读操作（查看状态、读日志、查配置），不要修改配置、重启服务、变更数据或删除文件。";
+
+/// 主机是否被标记为生产环境（临时取一次 hosts 锁，别在 await 前后持有）
+fn is_production(state: &Arc<AppState>, host_id: &str) -> bool {
+    state
+        .hosts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|h| h.id == host_id && h.production)
+}
+
+/// 把只读提醒挂进返回体。只在结果是对象时附加，不改动原有字段结构。
+fn attach_production_note(state: &Arc<AppState>, host_id: &str, value: &mut Value) {
+    if !is_production(state, host_id) {
+        return;
+    }
+    if let Value::Object(map) = value {
+        map.insert("productionWarning".to_string(), json!(PRODUCTION_NOTICE));
+    }
+}
+
 /// 隧道本身不记权限，回到它所属的主机
 fn perm_for_tunnel(state: &Arc<AppState>, tunnel_id: &str) -> PermissionLevel {
     let host_id = state
@@ -189,7 +212,8 @@ pub fn tool_defs() -> Value {
               "password": str_p("口令，存入系统密钥环"),
               "private_key_path": str_p("私钥路径"),
               "auth": { "type": "string", "enum": ["password", "key"] },
-              "group": str_p("分组"), "tags": { "type": "array", "items": { "type": "string" } }, "note": str_p("备注")
+              "group": str_p("分组"), "tags": { "type": "array", "items": { "type": "string" } }, "note": str_p("备注"),
+              "production": { "type": "boolean", "description": "标记为生产环境：终端显示警示角标，连接时提醒 AI 默认只读" }
           }, "required": ["name", "host", "username"] } },
         { "name": "ssh_update_host", "description": "修改主机（写操作）",
           "inputSchema": { "type": "object", "properties": {
@@ -197,11 +221,12 @@ pub fn tool_defs() -> Value {
               "port": { "type": "integer" }, "username": str_p("用户名"),
               "password": str_p("新口令"), "private_key_path": str_p("私钥路径"),
               "auth": { "type": "string", "enum": ["password", "key"] },
-              "group": str_p("分组"), "tags": { "type": "array", "items": { "type": "string" } }, "note": str_p("备注")
+              "group": str_p("分组"), "tags": { "type": "array", "items": { "type": "string" } }, "note": str_p("备注"),
+              "production": { "type": "boolean", "description": "标记为生产环境：终端显示警示角标，连接时提醒 AI 默认只读" }
           }, "required": ["host_id"] } },
         { "name": "ssh_delete_host", "description": "删除主机（写操作）",
           "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id") }, "required": ["host_id"] } },
-        { "name": "ssh_connect", "description": "建立并登记一个会话（写操作）",
+        { "name": "ssh_connect", "description": "建立并登记一个会话（写操作）。生产环境主机在返回里带 productionWarning，请据此默认只读",
           "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id") }, "required": ["host_id"] } },
         { "name": "ssh_disconnect", "description": "关闭会话及其 SFTP 通道（写操作）",
           "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id") }, "required": ["host_id"] } },
@@ -317,6 +342,7 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 // AI 建的主机默认记住口令；要不要记住由用户在界面里决定
                 remember_credentials: true,
                 has_password: false,
+                production: args.get("production").and_then(|v| v.as_bool()).unwrap_or(false),
             };
             if let Some(pw) = opt_s(args, "password") {
                 secret::set(&host.id, &pw).map_err(|e| e.to_string())?;
@@ -362,6 +388,10 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             }
             if let Some(arr) = args.get("tags").and_then(|v| v.as_array()) {
                 host.tags = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
+            // 生产标记只是提示、不参与权限判定，AI 可以改
+            if let Some(v) = args.get("production").and_then(|v| v.as_bool()) {
+                host.production = v;
             }
             if let Some(pw) = opt_s(args, "password") {
                 // 用户选了「不记住」的主机，AI 也不能把口令写进密钥环
@@ -414,7 +444,10 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 crate::session::STATUS_OPEN,
             );
             crate::session::register(state, info.clone());
-            Ok(json!({ "session": info, "elapsedMs": elapsed }))
+            let mut payload = json!({ "session": info, "elapsedMs": elapsed });
+            // 连接时就告知 AI：这台是生产机，默认只读
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
         }
         "ssh_disconnect" => {
             let host_id = s(args, "host_id");
@@ -465,39 +498,51 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             ) {
                 log_warn!("记录 MCP 命令历史失败: {e}");
             }
-            Ok(json!(executed?))
+            let mut payload = json!(executed?);
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
         }
         "ssh_sftp_upload" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("上传 {} -> {}", s(args, "local_path"), s(args, "remote_path")), Risk::Transfer).await?;
-            sftp_call(state, &host_id, SftpOp::Upload(s(args, "local_path"), s(args, "remote_path"))).await
+            let mut payload = sftp_call(state, &host_id, SftpOp::Upload(s(args, "local_path"), s(args, "remote_path"))).await?;
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
         }
         "ssh_sftp_download" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("下载 {} -> {}", s(args, "remote_path"), s(args, "local_path")), Risk::Transfer).await?;
-            sftp_call(state, &host_id, SftpOp::Download(s(args, "remote_path"), s(args, "local_path"))).await
+            let mut payload = sftp_call(state, &host_id, SftpOp::Download(s(args, "remote_path"), s(args, "local_path"))).await?;
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
         }
         "ssh_sftp_write" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("写入远端文件 {}", s(args, "path")), Risk::Write).await?;
             let data = s(args, "content").into_bytes();
-            sftp_call(state, &host_id, SftpOp::Write(s(args, "path"), data)).await
+            let mut payload = sftp_call(state, &host_id, SftpOp::Write(s(args, "path"), data)).await?;
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
         }
         "ssh_sftp_mkdir" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("创建目录 {}", s(args, "path")), Risk::Write).await?;
-            sftp_call(state, &host_id, SftpOp::Mkdir(s(args, "path"))).await
+            let mut payload = sftp_call(state, &host_id, SftpOp::Mkdir(s(args, "path"))).await?;
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
         }
         "ssh_sftp_delete" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
             let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
             gate(state, level, name, &format!("删除 {}", s(args, "path")), Risk::Destructive).await?;
-            sftp_call(state, &host_id, SftpOp::Remove(s(args, "path"), recursive)).await
+            let mut payload = sftp_call(state, &host_id, SftpOp::Remove(s(args, "path"), recursive)).await?;
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
         }
         "ssh_tunnel_start" => {
             let host_id = s(args, "host_id");

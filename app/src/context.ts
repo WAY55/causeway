@@ -14,4 +14,6 @@ export interface AppContext {
   openTool(hostId: string, tool: ToolKey): void;
   openSettings(): void;
   editHost(host: Host | null): Promise<void>;
+  duplicateHost(host: Host): Promise<void>;
+  deleteHost(host: Host): Promise<void>;
 }

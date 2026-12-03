@@ -98,9 +98,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_hosts,
             commands::save_host,
+            commands::duplicate_host,
             commands::unlock_host,
             commands::delete_host,
             commands::test_connection,
+            commands::test_host,
             commands::get_settings,
             commands::save_settings,
             commands::lock_state,

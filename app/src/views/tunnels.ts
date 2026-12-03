@@ -1,5 +1,5 @@
 import { api, type Host, type TunnelInfo } from "../api";
-import { errorText, toast, type View } from "../ui";
+import { errorText, escapeHtml, toast, type View } from "../ui";
 
 export function mountTunnels(root: HTMLElement, host: Host): View {
   root.innerHTML = `
@@ -52,12 +52,14 @@ export function mountTunnels(root: HTMLElement, host: Host): View {
         .map(
           (t) => `
           <tr>
-            <td><code>${t.bindAddr}</code></td>
-            <td><code>${t.targetHost}:${t.targetPort}</code></td>
-            <td><span class="pill${t.hostId === host.id ? " ok" : ""}">${
-              t.hostId === host.id ? host.name : t.hostId.slice(0, 8)
-            }</span></td>
-            <td style="text-align:right"><button class="ghost danger" data-stop="${t.id}">停止</button></td>
+            <td><code>${escapeHtml(t.bindAddr)}</code></td>
+            <td><code>${escapeHtml(t.targetHost)}:${t.targetPort}</code></td>
+            <td><span class="pill${t.hostId === host.id ? " ok" : ""}">${escapeHtml(
+              t.hostId === host.id ? host.name : t.hostId.slice(0, 8),
+            )}</span></td>
+            <td style="text-align:right"><button class="ghost danger" data-stop="${escapeHtml(
+              t.id,
+            )}">停止</button></td>
           </tr>`,
         )
         .join("");
@@ -73,7 +75,10 @@ export function mountTunnels(root: HTMLElement, host: Host): View {
         });
       });
     } catch (error) {
-      if (!disposed) body.innerHTML = `<tr><td colspan="4" class="hint">${errorText(error)}</td></tr>`;
+      if (!disposed)
+        body.innerHTML = `<tr><td colspan="4" class="hint">${escapeHtml(
+          errorText(error),
+        )}</td></tr>`;
     }
   };
 

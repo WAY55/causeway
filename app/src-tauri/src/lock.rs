@@ -145,7 +145,7 @@ fn hash_once(salt: &[u8], password: &[u8], prev: &[u8]) -> Vec<u8> {
 }
 
 /// 定长比较，不因首个不同字节提前返回（避免按耗时猜前缀）
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

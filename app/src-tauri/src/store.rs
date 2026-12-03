@@ -8,19 +8,33 @@ use crate::model::{HistoryEntry, Host, RuntimeInfo, Settings, Snippet};
 use crate::paths;
 use crate::{log_error, log_info, log_warn};
 
-/// 原子写：先写 .tmp 再替换，避免半截文件
-fn write_atomic(path: &Path, content: &str) -> AppResult<()> {
+/// 原子写：先写 .tmp 再替换，避免半截文件。
+///
+/// `std::fs::rename` 在 Windows 上走 `MoveFileEx(MOVEFILE_REPLACE_EXISTING)`，可以直接
+/// 覆盖已存在的目标，不需要先删。先删再改名中间有空窗，崩在那一瞬就两边的文件都没了。
+pub(crate) fn write_atomic(path: &Path, content: &str) -> AppResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, content)?;
-    if path.exists() {
-        // Windows 上 rename 不能覆盖已存在文件
-        fs::remove_file(path)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // 目标被别的进程占着（杀毒、索引、另一实例）时 rename 会失败。
+            // 这时才退回「删了再改名」，并把风险记进日志。
+            if !path.exists() {
+                return Err(rename_err.into());
+            }
+            log_warn!(
+                "{} 直接替换失败（{rename_err}），退回删除后重命名",
+                path.display()
+            );
+            fs::remove_file(path)?;
+            fs::rename(&tmp, path)?;
+            Ok(())
+        }
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
 }
 
 pub fn load_hosts() -> Vec<Host> {
@@ -35,24 +49,78 @@ pub fn load_hosts() -> Vec<Host> {
             return Vec::new();
         }
     };
-    match serde_json::from_str::<Vec<Host>>(&raw) {
-        Ok(mut list) => {
-            for h in list.iter_mut() {
-                if h.id.trim().is_empty() {
-                    h.id = uuid::Uuid::new_v4().to_string();
-                }
-            }
-            list
+    let items = match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Array(items)) => items,
+        Ok(other) => {
+            // 文件能解析但不是数组：整体隔离，绝不清空覆盖
+            quarantine(&path, &format!("顶层不是数组，而是 {}", kind_of(&other)));
+            return Vec::new();
         }
         Err(e) => {
-            // 损坏时隔离原文件，绝不清空覆盖
-            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let quarantine = path.with_file_name(format!("hosts.json.corrupt-{stamp}"));
-            let _ = fs::rename(&path, &quarantine);
-            log_error!("hosts.json 解析失败（{e}），已隔离为 {}", quarantine.display());
-            Vec::new()
+            quarantine(&path, &e.to_string());
+            return Vec::new();
+        }
+    };
+
+    // 逐条解析：一条记录坏了只丢这一条，不能让它把整份主机列表带走。
+    let mut list = Vec::with_capacity(items.len());
+    let mut rejected = Vec::new();
+    for item in items {
+        match serde_json::from_value::<Host>(item.clone()) {
+            Ok(mut host) => {
+                if host.id.trim().is_empty() {
+                    host.id = uuid::Uuid::new_v4().to_string();
+                }
+                list.push(host);
+            }
+            Err(e) => {
+                log_warn!("跳过一条无法解析的主机记录: {e}");
+                rejected.push(item);
+            }
         }
     }
+
+    if !rejected.is_empty() {
+        // 坏记录单独留一份，方便用户手工修；原文件在下次保存前不动
+        let dump = path.with_file_name("hosts.rejected.json");
+        match serde_json::to_string_pretty(&rejected) {
+            Ok(text) => {
+                if let Err(e) = fs::write(&dump, text) {
+                    log_warn!("写出 {} 失败: {e}", dump.display());
+                }
+            }
+            Err(e) => log_warn!("序列化被拒记录失败: {e}"),
+        }
+        log_error!(
+            "hosts.json 有 {} 条记录无法解析，已跳过；原始内容见 {}",
+            rejected.len(),
+            dump.display()
+        );
+    }
+
+    list
+}
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔值",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
+
+/// 损坏时隔离原文件，绝不清空覆盖
+fn quarantine(path: &Path, reason: &str) {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let target = path.with_file_name(format!("hosts.json.corrupt-{stamp}"));
+    let _ = fs::rename(path, &target);
+    log_error!(
+        "hosts.json 解析失败（{reason}），已隔离为 {}",
+        target.display()
+    );
 }
 
 pub fn save_hosts(hosts: &[Host]) -> AppResult<()> {

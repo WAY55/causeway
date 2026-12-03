@@ -179,7 +179,7 @@ function seed(): MockState {
 
   const now = Date.now();
   const history: HistoryEntry[] = [
-    { command: "systemctl status nginx --no-pager", hostName: "生产 Web", hostId: "h-web", source: "terminal", exitCode: 0, at: now - 42_000 },
+    { command: "systemctl status nginx --no-pager", hostName: "生产 Web", hostId: "h-web", source: "mcp", exitCode: 0, at: now - 42_000 },
     { command: "df -h", hostName: "生产 Web", hostId: "h-web", source: "terminal", exitCode: 0, at: now - 5 * 60_000 },
     { command: "tail -n 100 /var/log/nginx/error.log", hostName: "生产 Web", hostId: "h-web", source: "exec", exitCode: 0, at: now - 22 * 60_000 },
     { command: "docker ps --format '{{.Names}}\\t{{.Status}}'", hostName: "预发环境", hostId: "h-stage", source: "exec", exitCode: 0, at: now - 66 * 60_000 },
@@ -361,16 +361,42 @@ export function installMockBackend(): void {
           if (index >= 0) state.hosts[index] = host;
           else state.hosts.push(host);
           save();
+          emit("hosts:changed", { action: index >= 0 ? "update" : "add", id: host.id });
           return host;
+        }
+        case "duplicate_host": {
+          const source = state.hosts.find((item) => item.id === (a.hostId as unknown as string));
+          if (!source) throw "主机不存在";
+          const base = `${source.name.trim()} 副本`;
+          let name = base;
+          let seq = 2;
+          while (state.hosts.some((item) => item.name === name)) {
+            name = `${base} ${seq++}`;
+          }
+          // 浏览器里没有真实密钥环，沿用原主机的 hasPassword 标记做演示即可
+          const copy: MockHost = {
+            ...source,
+            id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            name,
+          };
+          state.hosts.push(copy);
+          save();
+          emit("hosts:changed", { action: "add", id: copy.id });
+          return copy;
         }
         case "unlock_host":
           return null;
         case "delete_host": {
-          state.hosts = state.hosts.filter((item) => item.id !== (a.hostId as unknown as string));
+          const id = a.hostId as unknown as string;
+          state.hosts = state.hosts.filter((item) => item.id !== id);
           save();
+          emit("hosts:changed", { action: "delete", id });
           return null;
         }
         case "test_connection":
+          return 42;
+        case "test_host":
+          // 草稿试连：不落盘，直接给个耗时
           return 42;
         case "get_settings":
           return state.settings;

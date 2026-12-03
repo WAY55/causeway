@@ -231,6 +231,15 @@ button.danger:hover {
   background: var(--danger-soft);
 }
 
+/* .menu button 后面的 color/hover 规则会盖掉 button.danger，菜单里单独固定一下 */
+.menu button.danger,
+.menu button.danger:hover {
+  color: var(--danger);
+}
+.menu button.danger:hover {
+  background: var(--danger-soft);
+}
+
 button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -387,6 +396,11 @@ kbd {
   color: var(--text-2);
   font-size: 10.5px;
   letter-spacing: 0.02em;
+}
+
+.tag.mcp {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .pill {
@@ -1821,6 +1835,17 @@ body.pane-dragging * {
 }
 
 /* 搜索框 */
+.pane-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pane-tool-row .filter {
+  flex: 1;
+  min-width: 0;
+}
+
 .filter {
   display: flex;
   align-items: center;
@@ -2522,6 +2547,76 @@ div.field > .field-label {
   color: var(--text-3);
   font-size: 10.5px;
   line-height: 1.6;
+}
+
+/* 分组输入联想：输入框 + 右侧展开按钮 + 浮在字段上的候选列表 */
+.combo-wrap {
+  position: relative;
+}
+.combo-wrap input {
+  padding-right: 28px;
+}
+.combo-toggle {
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+}
+.combo-toggle:hover {
+  background: transparent;
+  color: var(--text);
+}
+.combo-menu {
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  right: 0;
+  z-index: 6;
+  max-height: 184px;
+  overflow-y: auto;
+  padding: 3px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+}
+.combo-menu[hidden] {
+  display: none;
+}
+.combo-option {
+  width: 100%;
+  height: auto;
+  min-height: 26px;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 4px 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+}
+.combo-option:hover,
+.combo-option.active {
+  background: var(--hover);
+  border-color: transparent;
+  color: var(--text);
+}
+.combo-option .icon {
+  flex: none;
+  color: var(--text-3);
+}
+.combo-option span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .modal-body {

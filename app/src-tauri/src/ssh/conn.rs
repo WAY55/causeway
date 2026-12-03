@@ -1,7 +1,8 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -38,12 +39,26 @@ fn fingerprint(key: &[u8]) -> String {
     hex::encode(digest)
 }
 
+/// known_hosts 是「读-改-写」的共享文件：多个连接同时首连会互相覆盖。
+/// 用一把进程内的锁把整段括起来；写入本身再走原子替换（见 `store::write_atomic`）。
+static KNOWN_HOSTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn known_hosts_guard() -> MutexGuard<'static, ()> {
+    // 锁中毒说明上一次写入时有人 panic 了，文件仍是完整的（原子替换），继续用即可
+    KNOWN_HOSTS_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 /// known_hosts 采用极简格式：`host:port sha256:<hex>`，逐行比对。
 /// 未知主机首次连接即写入（TOFU）；不一致立即拒绝（fail-closed）。
 ///
 /// 同一台主机允许记录多条（服务器换了主机密钥类型时，会协商到另一种密钥）：
 /// 只要其中任意一条与本次协商到的密钥一致就放行，全部不一致才拒绝。
 fn verify_host_key(session: &Session, host: &str, port: u16) -> AppResult<()> {
+    // 整段读-改-写都要在锁里，否则并发首连会互相覆盖
+    let _guard = known_hosts_guard();
     let (key, _kind) = session
         .host_key()
         .ok_or_else(|| AppError::new("服务器未提供主机密钥"))?;
@@ -90,14 +105,11 @@ fn verify_host_key(session: &Session, host: &str, port: u16) -> AppResult<()> {
     }
 
     lines.push(format!("{id} {actual}"));
-    let _ = fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)?;
-    file.write_all(lines.join("\n").as_bytes())?;
-    file.write_all(b"\n")?;
+    // 原子替换：写到写一半被打断不会留下截断的 known_hosts（那会让以后所有连接被拒）
+    let mut content = lines.join("\n");
+    content.push('\n');
+    crate::store::write_atomic(&path, &content)
+        .map_err(|e| AppError::new(format!("known_hosts 写入失败: {e}")))?;
     log_info!("已记录新主机密钥: {id}");
     Ok(())
 }

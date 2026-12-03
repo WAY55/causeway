@@ -262,7 +262,7 @@ pub struct HistoryEntry {
     pub host_id: String,
     #[serde(default)]
     pub host_name: String,
-    /// terminal | exec | snippet
+    /// terminal | exec | snippet | mcp
     #[serde(default)]
     pub source: String,
     #[serde(default)]

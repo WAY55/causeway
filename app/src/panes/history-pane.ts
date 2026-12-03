@@ -1,7 +1,8 @@
 /**
  * 历史命令窗格。
  *
- * 命令来源有三类：终端里手敲（source=terminal）、命令执行页（exec）、常用命令执行（snippet）。
+ * 命令按执行方分两类展示：客户端（终端 / 命令执行页 / 常用命令）与 MCP 工具（ssh_exec）。
+ * 细分来源放在标签的 title 里，避免窄窗格塞不下两段文字。
  * 单击「填入」活动终端但不执行，双击或点执行按钮才真正回车，避免误触发。
  */
 
@@ -18,9 +19,16 @@ import { confirmDialog, escapeHtml, icon, relativeTime, toast } from "../ui";
 import { openSnippetEditor } from "./snippet-editor";
 
 const SOURCE_LABEL: Record<string, string> = {
-  terminal: "终端",
-  exec: "执行",
-  snippet: "常用",
+  terminal: "客户端执行",
+  exec: "客户端执行",
+  snippet: "客户端执行",
+  mcp: "MCP 执行",
+};
+const DETAIL_LABEL: Record<string, string> = {
+  terminal: "终端输入",
+  exec: "命令执行页",
+  snippet: "常用命令",
+  mcp: "MCP 工具 ssh_exec",
 };
 
 export function createHistoryPane(ctx: AppContext): PaneInstance {
@@ -63,7 +71,7 @@ export function createHistoryPane(ctx: AppContext): PaneInstance {
           <div class="cmd-main">
             <code class="cmd-text">${escapeHtml(entry.command)}</code>
             <div class="cmd-meta">
-              <span class="tag">${escapeHtml(SOURCE_LABEL[entry.source] ?? entry.source)}</span>
+              <span class="tag ${entry.source === "mcp" ? "mcp" : ""}" title="${escapeHtml(DETAIL_LABEL[entry.source] ?? entry.source)}">${escapeHtml(SOURCE_LABEL[entry.source] ?? "客户端执行")}</span>
               ${entry.hostName ? `<span class="meta-host">${escapeHtml(entry.hostName)}</span>` : ""}
               <span class="meta-time">${relativeTime(entry.at)}</span>
               ${

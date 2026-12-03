@@ -139,7 +139,7 @@ export interface SessionInfo {
   message: string;
 }
 
-export type HistorySource = "terminal" | "exec" | "snippet";
+export type HistorySource = "terminal" | "exec" | "snippet" | "mcp";
 
 export interface HistoryEntry {
   id: string;
@@ -182,11 +182,16 @@ export const api = {
   getHosts: () => invoke<Host[]>("get_hosts"),
   saveHost: (host: Host, password?: string) =>
     invoke<Host>("save_host", { host, password: password ?? null }),
+  /** 复制主机：后端生成新 id、副本名称和口令副本 */
+  duplicateHost: (hostId: string) => invoke<Host>("duplicate_host", { hostId }),
   deleteHost: (hostId: string) => invoke<void>("delete_host", { hostId }),
   /** 临时记下口令（只在本进程内存里，不写密钥环） */
   unlockHost: (hostId: string, password: string) =>
     invoke<void>("unlock_host", { hostId, password }),
   testConnection: (hostId: string) => invoke<number>("test_connection", { hostId }),
+  /** 用草稿配置试连，不落盘（编辑器里的「测试连接」） */
+  testHost: (host: Host, password?: string) =>
+    invoke<number>("test_host", { host, password: password ?? null }),
 
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
@@ -306,6 +311,15 @@ export function onSessionStatus(
 
 export function onMcpConfirm(handler: (req: ConfirmRequest) => void): Promise<UnlistenFn> {
   return listen<ConfirmRequest>("mcp:confirm", (event) => handler(event.payload));
+}
+
+/** 主机库被 MCP 工具改动（增/改/删）后，界面据此重新拉取列表 */
+export function onHostsChanged(
+  handler: (change: { action: "add" | "update" | "delete"; id: string }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ action: "add" | "update" | "delete"; id: string }>("hosts:changed", (event) =>
+    handler(event.payload),
+  );
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {

@@ -357,13 +357,13 @@ export function togglePane(key: PaneKey): boolean {
     if (pane.dock === "bottom") draft.bottomTab = key;
   } else {
     if (isArea(pane.dock)) {
-      const remaining = visiblePanesIn(pane.dock).filter((k) => k !== key);
+      const remaining = visiblePanesIn(pane.dock, draft).filter((k) => k !== key);
       if (remaining.length && remaining.every((k) => draft.panes[k].collapsed)) {
         draft.panes[remaining[0]] = { ...draft.panes[remaining[0]], collapsed: false };
       }
     }
     if (prefs.bottomTab === key) {
-      draft.bottomTab = visiblePanesIn("bottom").find((k) => k !== key) ?? null;
+      draft.bottomTab = visiblePanesIn("bottom", draft).find((k) => k !== key) ?? null;
     }
   }
 
@@ -413,14 +413,15 @@ export function movePane(key: PaneKey, dock: Dock, insertAt: number | null, rect
   const draft: UiPrefs = { ...prefs };
   draft.panes = { ...draft.panes, [key]: { ...pane, dock, visible: true } };
 
-  const others = panesIn(dock).filter((k) => k !== key);
-  const visibleOthers = others.filter((k) => prefs.panes[k].visible);
+  // 这里必须读 draft：key 的停靠位刚被改过，用 prefs 算出来的是旧列表
+  const others = panesIn(dock, draft).filter((k) => k !== key);
+  const visibleOthers = others.filter((k) => draft.panes[k].visible);
   const index = insertAt === null ? visibleOthers.length : Math.max(0, Math.min(insertAt, visibleOthers.length));
   const sequence = [
     ...visibleOthers.slice(0, index),
     key,
     ...visibleOthers.slice(index),
-    ...others.filter((k) => !prefs.panes[k].visible),
+    ...others.filter((k) => !draft.panes[k].visible),
   ];
   sequence.forEach((k, i) => {
     draft.panes[k] = { ...draft.panes[k], order: i };

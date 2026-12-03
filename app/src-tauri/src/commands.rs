@@ -13,7 +13,7 @@ use crate::model::{HistoryEntry, Host, LockState, SessionInfo, Settings, Snippet
 use crate::session;
 use crate::ssh::svc::{self, SftpOp};
 use crate::state::AppState;
-use crate::{lock, paths, secret, store};
+use crate::{lock, log_error, log_info, log_warn, paths, secret, store};
 
 async fn blocking<T, F>(f: F) -> Result<T, String>
 where
@@ -76,6 +76,69 @@ pub fn save_host(
     Ok(host)
 }
 
+/// 复制主机：生成新 id 与不重名的副本名称，其余配置（含权限）原样保留。
+/// 已保存到密钥环的口令会按新 id 复制一份，让副本即开即用；
+/// 读取/写入密钥环失败不阻断复制，只是副本需要重新输入口令。
+#[tauri::command]
+pub fn duplicate_host(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+) -> Result<Host, String> {
+    let source = {
+        let hosts = state.hosts.lock().unwrap();
+        hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到主机 {host_id}"))?
+    };
+
+    let mut copy = source.clone();
+    copy.id = uuid::Uuid::new_v4().to_string();
+    {
+        let hosts = state.hosts.lock().unwrap();
+        copy.name = duplicate_name(&hosts, &source.name);
+    }
+    // 口令标记先清掉，只有真的复制成功才置回来，避免出现「有标记、无口令」的假状态
+    copy.has_password = false;
+    if source.has_password {
+        match secret::get(&source.id) {
+            Ok(Some(pw)) => match secret::set(&copy.id, &pw) {
+                Ok(()) => copy.has_password = true,
+                Err(e) => log_warn!("复制主机口令失败（副本需重新输入）: {e}"),
+            },
+            Ok(None) => log_warn!("原主机标记了已保存口令但密钥环里读不到，副本需重新输入"),
+            Err(e) => log_warn!("读取原主机口令失败（副本需重新输入）: {e}"),
+        }
+    }
+    // 「不记住口令」的主机本次运行可能临时解锁过，把这份内存口令也带过去
+    let temp_pw = {
+        let unlocked = state.unlocked.lock().unwrap();
+        unlocked.get(&host_id).cloned()
+    };
+    if let Some(pw) = temp_pw {
+        state.unlocked.lock().unwrap().insert(copy.id.clone(), pw);
+    }
+
+    let mut hosts = state.hosts.lock().unwrap();
+    hosts.push(copy.clone());
+    store::save_hosts(&hosts).map_err(|e| e.to_string())?;
+    log_info!("已复制主机 {} → {}", source.name, copy.name);
+    Ok(copy)
+}
+
+/// 副本名字：「原名 副本」，重名时依次追加 2、3 …
+fn duplicate_name(hosts: &[Host], source_name: &str) -> String {
+    let base = format!("{} 副本", source_name.trim());
+    let mut candidate = base.clone();
+    let mut seq = 2;
+    while hosts.iter().any(|h| h.name == candidate) {
+        candidate = format!("{base} {seq}");
+        seq += 1;
+    }
+    candidate
+}
+
 /// 临时记下口令：只在本次运行的内存里，不写密钥环也不落盘。
 /// 「不记住用户名和密码」的主机每次连接都要重新输入，这里保证
 /// 同一条连接派生出的 SFTP / 命令 / 隧道不用反复问。
@@ -108,7 +171,37 @@ pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(
     state.unlocked.lock().unwrap().remove(&host_id);
     session::close_host(&state, &host_id);
     state.sftps.lock().unwrap().remove(&host_id);
+    // 主机没了，它名下的隧道也要停：否则本地端口一直占着，列表里留孤儿
+    let stopped = stop_host_tunnels(&state, &host_id);
+    if stopped > 0 {
+        log_info!("删除主机时停止了 {stopped} 条隧道");
+    }
     Ok(())
+}
+
+/// 停掉某主机名下的全部隧道。删除主机时调用，避免端口泄漏。
+/// 返回实际停掉的条数（调用方可以据此决定要不要提示）。
+pub fn stop_host_tunnels(state: &Arc<AppState>, host_id: &str) -> usize {
+    let ids: Vec<String> = {
+        let tunnels = state.tunnels.lock().unwrap();
+        tunnels
+            .iter()
+            .filter(|(_, (info, _))| info.host_id == host_id)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut tunnels = state.tunnels.lock().unwrap();
+    let mut stopped = 0;
+    for id in ids {
+        if let Some((_, handle)) = tunnels.remove(&id) {
+            handle.stop();
+            stopped += 1;
+        }
+    }
+    stopped
 }
 
 #[tauri::command]
@@ -118,6 +211,45 @@ pub async fn test_connection(
 ) -> Result<u64, String> {
     let state = local_state(&state);
     let target = target_for(&state, &host_id)?;
+    blocking(move || crate::ssh::conn::probe(&target).map_err(|e| e.to_string())).await
+}
+
+/// 用编辑器里的草稿直接试连，**不落盘**。
+///
+/// 「测试连接」只是确认配置对不对，不该顺手把主机写进 hosts.json——那样用户
+/// 只想试一下再取消，主机已经被存下来了。
+#[tauri::command]
+pub async fn test_host(host: Host, password: Option<String>) -> Result<u64, String> {
+    if host.host.trim().is_empty() {
+        return Err("地址不能为空".to_string());
+    }
+    let typed = password.filter(|p| !p.is_empty());
+    // 编辑已有主机且没重输口令时，回落到密钥环里的那份
+    let password = match typed {
+        Some(pw) => Some(pw),
+        None if host.has_password && !host.id.is_empty() => {
+            secret::get(&host.id).ok().flatten()
+        }
+        None => None,
+    };
+    let target = crate::ssh::conn::Target {
+        host: host.host,
+        port: if host.port == 0 { 22 } else { host.port },
+        username: host.username,
+        password: if host.auth == crate::model::AuthKind::Password {
+            password
+        } else {
+            None
+        },
+        private_key_path: if host.auth == crate::model::AuthKind::Key
+            && !host.private_key_path.is_empty()
+        {
+            Some(host.private_key_path)
+        } else {
+            None
+        },
+        timeout_ms: host.connect_timeout_ms,
+    };
     blocking(move || crate::ssh::conn::probe(&target).map_err(|e| e.to_string())).await
 }
 
@@ -396,8 +528,10 @@ pub async fn shell_open(
         session::set_status(&hook_state, &hook_id, status, message);
     };
 
-    let handle = blocking(move || Ok(svc::start_shell(app, id, target, cols.max(20), rows.max(5), hook)))
-        .await?;
+    // 上下都要夹：只有下限时，前端传个荒唐值会让远端 pty 分配一块巨大的画布
+    let cols = cols.clamp(20, 1000);
+    let rows = rows.clamp(5, 500);
+    let handle = blocking(move || Ok(svc::start_shell(app, id, target, cols, rows, hook))).await?;
 
     state.shells.lock().unwrap().insert(session_id.clone(), handle);
     session::register(&state, info.clone());
@@ -431,7 +565,9 @@ pub fn shell_resize(
 ) -> Result<(), String> {
     let shells = state.shells.lock().unwrap();
     if let Some(handle) = shells.get(&session_id) {
-        let _ = handle.tx.send(svc::ShellCmd::Resize(cols, rows));
+        let _ = handle
+            .tx
+            .send(svc::ShellCmd::Resize(cols.clamp(20, 1000), rows.clamp(5, 500)));
     }
     Ok(())
 }
@@ -495,12 +631,10 @@ async fn ensure_sftp(state: &Arc<AppState>, host_id: &str) -> Result<svc::SftpHa
     }
     let target = target_for(state, host_id)?;
     let created = blocking(move || svc::start_sftp(target).map_err(|e| e.to_string())).await?;
-    state
-        .sftps
-        .lock()
-        .unwrap()
-        .insert(host_id.to_string(), created.clone());
-    Ok(created)
+    // 并发下别人可能已经建好了：谁先入座谁留下，后到的那条随作用域结束自行断开，
+    // 不要直接 insert——那会把先建好的句柄挤掉，连接泄漏一条。
+    let mut sftps = state.sftps.lock().unwrap();
+    Ok(sftps.entry(host_id.to_string()).or_insert(created).clone())
 }
 
 async fn sftp_call(state: &Arc<AppState>, host_id: &str, op: SftpOp) -> Result<Value, String> {
@@ -665,45 +799,43 @@ pub fn history_list(state: State<'_, Arc<AppState>>) -> Vec<HistoryEntry> {
     state.history.lock().unwrap().clone()
 }
 
-/// 追加历史。与上一条完全相同时只更新时间，避免重复刷屏。
-#[tauri::command]
-pub fn history_push(
-    state: State<'_, Arc<AppState>>,
-    command: String,
-    host_id: Option<String>,
-    host_name: Option<String>,
-    source: Option<String>,
+/// 追加历史的最小单元，界面命令与 MCP 执行共用。
+/// 上一条「同命令 + 同主机 + 同来源」时只更新时间与退出码，避免重复刷屏；
+/// 来源纳入去重键，MCP 与客户端跑同一条命令也能各自留痕。
+pub fn record_history(
+    state: &AppState,
+    command: &str,
+    host_id: &str,
+    host_name: &str,
+    source: &str,
     exit_code: Option<i32>,
 ) -> Result<Vec<HistoryEntry>, String> {
-    let command = command.trim().to_string();
+    let command = command.trim();
     if command.is_empty() {
         return Ok(state.history.lock().unwrap().clone());
     }
     let now = chrono::Utc::now().timestamp_millis();
-    let host = host_id.unwrap_or_default();
-    let source = source.unwrap_or_else(|| "exec".to_string());
     let mut history = state.history.lock().unwrap();
 
     let same_as_last = history
         .first()
-        .map(|f| f.command == command && f.host_id == host)
+        .map(|f| f.command == command && f.host_id == host_id && f.source == source)
         .unwrap_or(false);
 
     if same_as_last {
         if let Some(first) = history.first_mut() {
             first.at = now;
             first.exit_code = exit_code;
-            first.source = source;
         }
     } else {
         history.insert(
             0,
             HistoryEntry {
                 id: uuid::Uuid::new_v4().to_string(),
-                command,
-                host_id: host,
-                host_name: host_name.unwrap_or_default(),
-                source,
+                command: command.to_string(),
+                host_id: host_id.to_string(),
+                host_name: host_name.to_string(),
+                source: source.to_string(),
                 exit_code,
                 at: now,
             },
@@ -715,6 +847,25 @@ pub fn history_push(
     drop(history);
     store::save_history(&snapshot).map_err(|e| e.to_string())?;
     Ok(snapshot)
+}
+
+#[tauri::command]
+pub fn history_push(
+    state: State<'_, Arc<AppState>>,
+    command: String,
+    host_id: Option<String>,
+    host_name: Option<String>,
+    source: Option<String>,
+    exit_code: Option<i32>,
+) -> Result<Vec<HistoryEntry>, String> {
+    record_history(
+        state.inner().as_ref(),
+        &command,
+        host_id.as_deref().unwrap_or(""),
+        host_name.as_deref().unwrap_or(""),
+        source.as_deref().unwrap_or("exec"),
+        exit_code,
+    )
 }
 
 #[tauri::command]
@@ -872,7 +1023,10 @@ pub fn ensure_mcp_started(state: &Arc<AppState>) -> Result<McpStatus, String> {
         settings.mcp.enabled = true;
         settings.mcp.port = bound;
         settings.mcp.token = token.clone();
-        store::save_settings(&settings).ok();
+        // 落盘失败不能静默：下次启动会重新生成 token，客户端里存的旧令牌全部认证失败
+        if let Err(e) = store::save_settings(&settings) {
+            log_error!("保存 MCP 配置失败（重启后 token 会变，客户端需重新复制）: {e}");
+        }
     }
     *state.mcp.lock().unwrap() = Some(handle);
 

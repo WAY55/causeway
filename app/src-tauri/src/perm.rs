@@ -37,6 +37,23 @@ impl PermissionLevel {
             PermissionLevel::AllowAll => "allowAll",
         }
     }
+
+    /// 取更严格的一档。用于「AI 传进来一个参数会影响判定」的场合：
+    /// 与全局等级合并后，参数只能让审批变严，不能让审批变松。
+    pub fn stricter(self, other: PermissionLevel) -> PermissionLevel {
+        fn rank(level: PermissionLevel) -> u8 {
+            match level {
+                PermissionLevel::AskAll => 0,
+                PermissionLevel::AskBlacklist => 1,
+                PermissionLevel::AllowAll => 2,
+            }
+        }
+        if rank(self) <= rank(other) {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 /// 某一级的取值方式
@@ -130,7 +147,10 @@ pub enum Risk<'a> {
     Command(&'a str),
     /// 删除类操作（删主机、删远端文件）
     Destructive,
-    /// 其余写操作（改主机、传文件、建目录、隧道、连接/断开）
+    /// 本机与远端之间的整文件传输。读方向能把本机任意文件（如私钥）带出去，
+    /// 写方向能覆盖本机任意路径，所以 `askBlacklist` 档也要求审批。
+    Transfer,
+    /// 其余写操作（改主机、写远端文件、建目录、隧道、连接/断开）
     Write,
 }
 
@@ -153,7 +173,7 @@ pub fn decide(level: PermissionLevel, risk: Risk<'_>, blacklist: &[String]) -> D
                     Decision::Allow
                 }
             }
-            Risk::Destructive => Decision::Ask,
+            Risk::Destructive | Risk::Transfer => Decision::Ask,
             Risk::Write => Decision::Allow,
         },
     }
@@ -401,6 +421,21 @@ mod tests {
             decide(PermissionLevel::AskBlacklist, Risk::Write, &list),
             Decision::Allow
         );
+        // 文件传输能读本机私钥 / 覆盖本机文件，不许直接放行
+        assert_eq!(
+            decide(PermissionLevel::AskBlacklist, Risk::Transfer, &list),
+            Decision::Ask
+        );
+    }
+
+    #[test]
+    fn stricter_never_relaxes() {
+        use PermissionLevel::*;
+        // AI 传入的分组只能把判定变严
+        assert_eq!(AskAll.stricter(AllowAll), AskAll);
+        assert_eq!(AllowAll.stricter(AskAll), AskAll);
+        assert_eq!(AskBlacklist.stricter(AllowAll), AskBlacklist);
+        assert_eq!(AllowAll.stricter(AllowAll), AllowAll);
     }
 
     #[test]

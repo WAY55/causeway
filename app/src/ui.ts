@@ -258,6 +258,10 @@ interface DialogAction {
   value?: string;
 }
 
+/// 打开中的对话框（后进先出）。多层叠加时只有栈顶那个响应键盘——
+/// 否则按一次 Esc / Enter 会把底下的对话框一起关掉。
+const dialogStack: HTMLElement[] = [];
+
 export function dialog(options: {
   title: string;
   body?: string;
@@ -304,11 +308,14 @@ export function dialog(options: {
         </div>
       </div>`;
     document.body.appendChild(mask);
+    dialogStack.push(mask);
     const first = mask.querySelector<HTMLInputElement>("input,textarea");
     first?.focus();
     first?.select?.();
 
     const finish = (result: { action: string; values: Record<string, string> } | null) => {
+      const at = dialogStack.lastIndexOf(mask);
+      if (at >= 0) dialogStack.splice(at, 1);
       mask.remove();
       document.removeEventListener("keydown", onKey, true);
       resolve(result);
@@ -321,6 +328,8 @@ export function dialog(options: {
       return values;
     };
     const onKey = (event: KeyboardEvent) => {
+      // 叠加时只让栈顶处理，不然一次按键会把下面几层一起收掉
+      if (dialogStack[dialogStack.length - 1] !== mask) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         finish(null);

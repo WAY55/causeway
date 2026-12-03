@@ -24,14 +24,17 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
   el.className = "pane-inner";
   el.innerHTML = `
     <div class="pane-tools">
-      <div class="filter">
-        <span class="filter-icon">${icon("search", 13)}</span>
-        <input
-          data-filter
-          placeholder="搜索主机 / 分组"
-          title="可按名称、地址、用户名、分组、标签搜索"
-          spellcheck="false"
-        />
+      <div class="pane-tool-row">
+        <div class="filter">
+          <span class="filter-icon">${icon("search", 13)}</span>
+          <input
+            data-filter
+            placeholder="搜索主机 / 分组"
+            title="可按名称、地址、用户名、分组、标签搜索"
+            spellcheck="false"
+          />
+        </div>
+        <button type="button" class="icon-btn" data-act="refresh" title="重新读取主机列表">${icon("refresh", 13)}</button>
       </div>
     </div>
     <div class="pane-list" data-list></div>
@@ -135,6 +138,10 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
     }
   });
 
+  el.querySelector('[data-act="refresh"]')!.addEventListener("click", () => {
+    void ctx.reloadHosts();
+  });
+
   el.querySelector('[data-act="new-host"]')!.addEventListener("click", () => {
     void ctx.editHost(null);
   });
@@ -172,12 +179,19 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
       <button type="button" data-tool="sftp">${icon("layers", 13)} SFTP 文件</button>
       <button type="button" data-tool="tunnels">${icon("refresh", 13)} 端口隧道</button>
       <div class="menu-sep"></div>
-      <button type="button" data-tool="edit">${icon("pencil", 13)} 编辑主机</button>`;
+      <button type="button" data-tool="duplicate">${icon("copy", 13)} 复制主机</button>
+      <button type="button" data-tool="edit">${icon("pencil", 13)} 编辑主机</button>
+      <div class="menu-sep"></div>
+      <button type="button" data-tool="delete" class="danger">${icon("trash", 13)} 删除主机</button>`;
     popover(anchor, menu, { width: 176 });
     menu.querySelectorAll<HTMLElement>("[data-tool]").forEach((button) => {
       button.addEventListener("click", () => {
         const tool = button.dataset.tool;
-        if (tool === "edit") {
+        if (tool === "delete") {
+          void ctx.deleteHost(host);
+        } else if (tool === "duplicate") {
+          void ctx.duplicateHost(host);
+        } else if (tool === "edit") {
           void ctx.editHost(host);
         } else if (tool === "session") {
           void ctx.openSession(host);

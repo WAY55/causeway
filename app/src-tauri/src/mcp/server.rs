@@ -17,10 +17,45 @@ fn authorized(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
     if expected.is_empty() {
         return false;
     }
-    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
-        Some(v) => v.trim() == format!("Bearer {expected}"),
-        None => false,
+    let raw = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        Some(v) => v.trim(),
+        None => return false,
+    };
+    // 方案名按 RFC 7235 不区分大小写
+    let (scheme, token) = match raw.split_once(' ') {
+        Some((scheme, token)) => (scheme, token.trim()),
+        None => return false,
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
     }
+    // 定长比较：别让响应时间泄露 token 前缀
+    crate::lock::constant_time_eq(token.as_bytes(), expected.as_bytes())
+}
+
+/// 只允许本机来源。
+///
+/// 不能用 `starts_with("http://127.0.0.1")`——那样 `http://127.0.0.1.evil.com`
+/// 也会通过。这里取出 authority 里的 host 精确比对，端口随便。
+fn origin_allowed(origin: &str) -> bool {
+    let rest = match origin.strip_prefix("http://") {
+        Some(v) => v,
+        None => return false,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        // IPv6 字面量：保留到 ']' 为止
+        match after_bracket.split_once(']') {
+            Some((inner, _)) => format!("[{inner}]"),
+            None => return false,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, _)) => h.to_string(),
+            None => authority.to_string(),
+        }
+    };
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn json_response(payload: Value, session_id: Option<String>) -> Response {
@@ -50,7 +85,8 @@ async fn handle(
 
     // 仅接受本机来源，拒绝浏览器跨站访问
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        if !(origin.starts_with("http://127.0.0.1") || origin.starts_with("http://localhost")) {
+        if !origin_allowed(origin) {
+            log_warn!("MCP 拒绝了来源 {origin}");
             return (StatusCode::FORBIDDEN, "origin not allowed").into_response();
         }
     }
@@ -102,6 +138,24 @@ async fn handle(
     };
     // 无状态：不校验客户端带来的会话号，每次换发新的
     json_response(payload, Some(uuid::Uuid::new_v4().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::origin_allowed;
+
+    #[test]
+    fn origin_must_be_exactly_local() {
+        assert!(origin_allowed("http://127.0.0.1:1420"));
+        assert!(origin_allowed("http://localhost"));
+        assert!(origin_allowed("http://[::1]:8080"));
+        // 前缀匹配漏掉的那一类
+        assert!(!origin_allowed("http://127.0.0.1.evil.com"));
+        assert!(!origin_allowed("http://localhost.evil.com"));
+        assert!(!origin_allowed("https://127.0.0.1"));
+        assert!(!origin_allowed("null"));
+        assert!(!origin_allowed("http://127.0.0.1@evil.com"));
+    }
 }
 
 pub struct ServerHandle {

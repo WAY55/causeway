@@ -41,7 +41,8 @@ export async function pushHistory(draft: HistoryDraft): Promise<void> {
   // 先本地插入，界面不必等磁盘往返；随后用后端结果对齐（含去重与截断）
   entries = [
     {
-      id: `local-${Date.now()}`,
+      // 同一毫秒内连续两条会撞 id，用随机串
+      id: `local-${crypto.randomUUID()}`,
       command,
       hostId: draft.hostId ?? "",
       hostName: draft.hostName ?? "",

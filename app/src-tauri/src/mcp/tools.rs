@@ -2,6 +2,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
+use tauri::Emitter;
 
 use crate::mcp::confirm::gate;
 use crate::model::{AuthKind, Host, SessionInfo};
@@ -9,7 +10,7 @@ use crate::perm::{PermissionLevel, PermissionRule, Risk};
 use crate::ssh::conn::Target;
 use crate::ssh::svc::{self, SftpOp};
 use crate::state::AppState;
-use crate::{secret, store};
+use crate::{log_warn, secret, store};
 
 fn s(args: &Value, key: &str) -> String {
     args.get(key)
@@ -27,6 +28,28 @@ fn opt_s(args: &Value, key: &str) -> Option<String> {
 
 fn u64_of(args: &Value, key: &str, default: u64) -> u64 {
     args.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+}
+
+/// 取端口参数。超出 1-65535 直接报错：`as u16` 会把 70000 静默截成 4464，
+/// 结果连到一个完全不相干的端口。
+fn port_of(args: &Value, key: &str, default: u16) -> Result<u16, String> {
+    match args.get(key).and_then(|v| v.as_u64()) {
+        None => Ok(default),
+        Some(v) => u16::try_from(v)
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| format!("{key} 不是合法端口（1-65535）：{v}")),
+    }
+}
+
+/// 同上，但允许 0（0 表示自动分配本地端口）
+fn local_port_of(args: &Value, key: &str) -> Result<u16, String> {
+    match args.get(key).and_then(|v| v.as_u64()) {
+        None => Ok(0),
+        Some(v) => {
+            u16::try_from(v).map_err(|_| format!("{key} 超出端口范围（0-65535）：{v}"))
+        }
+    }
 }
 
 async fn blocking<T, F>(f: F) -> Result<T, String>
@@ -56,6 +79,11 @@ fn perm_for_host(state: &Arc<AppState>, host_id: &str) -> PermissionLevel {
 fn perm_for_group(state: &Arc<AppState>, group: &str) -> PermissionLevel {
     let permissions = state.settings.lock().unwrap().permissions.clone();
     permissions.resolve_group(group)
+}
+
+/// 全局等级。用于 AI 传参能影响判定的场合，与分组等级合并后取严。
+fn global_level(state: &Arc<AppState>) -> PermissionLevel {
+    state.settings.lock().unwrap().permissions.global
 }
 
 /// 隧道本身不记权限，回到它所属的主机
@@ -111,12 +139,9 @@ async fn ensure_sftp(state: &Arc<AppState>, host_id: &str) -> Result<svc::SftpHa
     }
     let target = target_for(state, host_id)?;
     let handle = blocking(move || svc::start_sftp(target).map_err(|e| e.to_string())).await?;
-    state
-        .sftps
-        .lock()
-        .unwrap()
-        .insert(host_id.to_string(), handle.clone());
-    Ok(handle)
+    // 并发下别人可能已经建好了：先入座的留下，多出来的那条自行断开
+    let mut sftps = state.sftps.lock().unwrap();
+    Ok(sftps.entry(host_id.to_string()).or_insert(handle).clone())
 }
 
 async fn sftp_call(
@@ -260,18 +285,22 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             Ok(json!(list))
         }
         "ssh_get_settings" => {
-            let settings = state.settings.lock().unwrap().clone();
+            let mut settings = state.settings.lock().unwrap().clone();
+            // 令牌不交给 AI：它会原样进入模型上下文。需要配客户端时由用户在界面里复制。
+            settings.mcp.token = String::new();
             Ok(json!(settings))
         }
         "ssh_add_host" => {
             let summary = format!("新增主机 {} ({}@{})", s(args, "name"), s(args, "username"), s(args, "host"));
-            let level = perm_for_group(state, &s(args, "group"));
+            // 分组是 AI 传进来的，不能让它单独决定审批等级：
+            // 传一个 allowAll 的分组名就能免审批建主机。与全局取严即可堵住。
+            let level = perm_for_group(state, &s(args, "group")).stricter(global_level(state));
             gate(state, level, name, &summary, Risk::Write).await?;
             let mut host = Host {
                 id: uuid::Uuid::new_v4().to_string(),
                 name: s(args, "name"),
                 host: s(args, "host"),
-                port: u64_of(args, "port", 22) as u16,
+                port: port_of(args, "port", 22)?,
                 username: s(args, "username"),
                 auth: if s(args, "auth") == "key" { AuthKind::Key } else { AuthKind::Password },
                 private_key_path: s(args, "private_key_path"),
@@ -298,6 +327,8 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 hosts.push(host.clone());
                 store::save_hosts(&hosts).map_err(|e| e.to_string())?;
             }
+            // 主机库变了要通知界面重新拉取，否则 AI 加完主机客户端列表看不到
+            let _ = state.app.emit("hosts:changed", json!({ "action": "add", "id": host.id }));
             Ok(json!(host))
         }
         "ssh_update_host" => {
@@ -314,9 +345,17 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             if let Some(v) = opt_s(args, "name") { host.name = v; }
             if let Some(v) = opt_s(args, "host") { host.host = v; }
             if let Some(v) = opt_s(args, "username") { host.username = v; }
-            if args.get("port").is_some() { host.port = u64_of(args, "port", 22) as u16; }
+            if args.get("port").is_some() { host.port = port_of(args, "port", 22)?; }
             if let Some(v) = opt_s(args, "private_key_path") { host.private_key_path = v; }
-            if let Some(v) = opt_s(args, "group") { host.group = v; }
+            // 分组决定审批等级：AI 改分组等于给自己换一套门禁，一律拒绝。
+            // 真要挪分组请用户在界面里操作。
+            if let Some(v) = opt_s(args, "group") {
+                if v != host.group {
+                    return Err(
+                        "MCP 不能修改主机分组（分组决定审批等级），请在应用界面里调整".to_string(),
+                    );
+                }
+            }
             if let Some(v) = opt_s(args, "note") { host.note = v; }
             if let Some(v) = args.get("auth").and_then(|v| v.as_str()) {
                 host.auth = if v == "key" { AuthKind::Key } else { AuthKind::Password };
@@ -335,6 +374,7 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             }
             let updated = host.clone();
             store::save_hosts(&hosts).map_err(|e| e.to_string())?;
+            let _ = state.app.emit("hosts:changed", json!({ "action": "update", "id": id }));
             Ok(json!(updated))
         }
         "ssh_delete_host" => {
@@ -350,6 +390,9 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             state.unlocked.lock().unwrap().remove(&id);
             state.sftps.lock().unwrap().remove(&id);
             crate::session::close_host(state, &id);
+            // 隧道也要停，否则本地端口一直占着，tunnel_list 里留下孤儿
+            crate::commands::stop_host_tunnels(state, &id);
+            let _ = state.app.emit("hosts:changed", json!({ "action": "delete", "id": id }));
             Ok(json!({ "deleted": id }))
         }
         "ssh_connect" => {
@@ -378,8 +421,9 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("断开主机 {host_id}"), Risk::Write).await?;
             state.sftps.lock().unwrap().remove(&host_id);
-            crate::session::close_host(state, &host_id);
-            Ok(json!({ "disconnected": host_id }))
+            // 只关 MCP 自己登记的探测会话；用户终端（kind = "shell"）不能被踢掉
+            let closed = crate::session::close_probe_sessions(state, &host_id);
+            Ok(json!({ "disconnected": host_id, "closedSessions": closed }))
         }
         "ssh_exec" => {
             let host_id = s(args, "host_id");
@@ -395,22 +439,44 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             .await?;
             let target = target_for(state, &host_id)?;
             let timeout = u64_of(args, "timeout_ms", state.settings.lock().unwrap().exec_timeout_ms);
-            let result = blocking(move || {
-                svc::exec(&target, &command, timeout, 1024 * 1024).map_err(|e| e.to_string())
+            let exec_command = command.clone();
+            let executed = blocking(move || {
+                svc::exec(&target, &exec_command, timeout, 1024 * 1024).map_err(|e| e.to_string())
             })
-            .await?;
-            Ok(json!(result))
+            .await;
+            // MCP 执行的命令也要进历史：执行失败同样记一笔，退出码留空。
+            // 审批被拒的不会走到这里，所以历史里不会出现「没执行」的命令。
+            let exit_code = executed.as_ref().ok().map(|r| r.exit_code);
+            let host_name = state
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|h| h.id == host_id)
+                .map(|h| h.name.clone())
+                .unwrap_or_default();
+            if let Err(e) = crate::commands::record_history(
+                state.as_ref(),
+                &command,
+                &host_id,
+                &host_name,
+                "mcp",
+                exit_code,
+            ) {
+                log_warn!("记录 MCP 命令历史失败: {e}");
+            }
+            Ok(json!(executed?))
         }
         "ssh_sftp_upload" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
-            gate(state, level, name, &format!("上传 {} -> {}", s(args, "local_path"), s(args, "remote_path")), Risk::Write).await?;
+            gate(state, level, name, &format!("上传 {} -> {}", s(args, "local_path"), s(args, "remote_path")), Risk::Transfer).await?;
             sftp_call(state, &host_id, SftpOp::Upload(s(args, "local_path"), s(args, "remote_path"))).await
         }
         "ssh_sftp_download" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
-            gate(state, level, name, &format!("下载 {} -> {}", s(args, "remote_path"), s(args, "local_path")), Risk::Write).await?;
+            gate(state, level, name, &format!("下载 {} -> {}", s(args, "remote_path"), s(args, "local_path")), Risk::Transfer).await?;
             sftp_call(state, &host_id, SftpOp::Download(s(args, "remote_path"), s(args, "local_path"))).await
         }
         "ssh_sftp_write" => {
@@ -436,8 +502,11 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
         "ssh_tunnel_start" => {
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
-            let remote_port = u64_of(args, "remote_port", 0) as u16;
-            let local_port = u64_of(args, "local_port", 0) as u16;
+            let remote_port = port_of(args, "remote_port", 0)?;
+            if remote_port == 0 {
+                return Err("remote_port 必须指定（1-65535）".to_string());
+            }
+            let local_port = local_port_of(args, "local_port")?;
             let mut remote_host = s(args, "remote_host");
             if remote_host.is_empty() {
                 remote_host = "127.0.0.1".to_string();

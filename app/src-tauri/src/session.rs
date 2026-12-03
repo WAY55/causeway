@@ -61,7 +61,7 @@ pub fn close(state: &Arc<AppState>, session_id: &str) {
     state.sessions.lock().unwrap().retain(|s| s.id != session_id);
 }
 
-/// 关闭某主机的全部会话（删除主机、MCP 断连时使用）。
+/// 关闭某主机的全部会话（删除主机时使用）。
 pub fn close_host(state: &Arc<AppState>, host_id: &str) {
     let ids: Vec<String> = state
         .sessions
@@ -74,4 +74,24 @@ pub fn close_host(state: &Arc<AppState>, host_id: &str) {
     for id in ids {
         close(state, &id);
     }
+}
+
+/// 只关闭 MCP 自己登记的探测会话（kind = "session"）。
+///
+/// 用户终端是 kind = "shell"，不能跟着一起关——AI 喊一句 disconnect
+/// 不该把人家正在跑的终端踢掉。返回关闭的条数。
+pub fn close_probe_sessions(state: &Arc<AppState>, host_id: &str) -> usize {
+    let ids: Vec<String> = state
+        .sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.host_id == host_id && s.kind == "session")
+        .map(|s| s.id.clone())
+        .collect();
+    let count = ids.len();
+    for id in ids {
+        close(state, &id);
+    }
+    count
 }

@@ -9,7 +9,7 @@
  *   main      —— 把上面几层接起来，处理全局快捷键、主题、MCP 确认弹窗
  */
 
-import { api, onMcpConfirm, type ConfirmRequest, type Host } from "./api";
+import { api, onHostsChanged, onMcpConfirm, type ConfirmRequest, type Host } from "./api";
 import { emitBus, onBus } from "./bus";
 import type { AppContext } from "./context";
 import { installDesktopBehaviors } from "./desktop";
@@ -49,7 +49,17 @@ import { Sessions } from "./sessions";
 import { loadHistory } from "./stores/history";
 import { loadSnippets } from "./stores/snippets";
 import { applyTheme, themeMeta, THEMES, watchSystemTheme, type ThemeChoice } from "./theme";
-import { closePopover, dialog, escapeHtml, errorText, icon, isPopoverOpen, popover, toast } from "./ui";
+import {
+  closePopover,
+  confirmDialog,
+  dialog,
+  escapeHtml,
+  errorText,
+  icon,
+  isPopoverOpen,
+  popover,
+  toast,
+} from "./ui";
 import { promptHostPassword, type CredentialInput } from "./views/credential";
 import { openHostEditor } from "./views/host-editor";
 import { isPaletteOpen, openPalette } from "./views/palette";
@@ -199,6 +209,28 @@ async function editHost(host: Host | null): Promise<void> {
   if (result === "deleted") toast("主机已删除");
 }
 
+async function duplicateHost(host: Host): Promise<void> {
+  try {
+    const copy = await api.duplicateHost(host.id);
+    await reloadHosts();
+    toast(`已复制为「${copy.name}」`);
+  } catch (error) {
+    toast(errorText(error), true);
+  }
+}
+
+async function deleteHost(host: Host): Promise<void> {
+  const ok = await confirmDialog("删除主机", `确认删除主机「${host.name}」？`, "删除");
+  if (!ok) return;
+  try {
+    await api.deleteHost(host.id);
+    await reloadHosts();
+    toast("已删除");
+  } catch (error) {
+    toast(errorText(error), true);
+  }
+}
+
 Object.assign(ctx, {
   sessions,
   workspace,
@@ -216,6 +248,8 @@ Object.assign(ctx, {
   },
   openSettings: () => workspace.openSettings(),
   editHost,
+  duplicateHost,
+  deleteHost,
 });
 
 workspace.onNewSession = () => openHostPicker(newSessionButton);
@@ -808,6 +842,16 @@ window.addEventListener("resize", () => {
 window.addEventListener(
   "keydown",
   (event) => {
+    // F5（含 Ctrl/Shift+F5 强制刷新）会重新加载整个 WebView，丢掉所有会话、
+    // 标签和未保存状态，一律吃掉。放在最前面、锁屏让路判断之前：锁屏时同样
+    // 不能让页面被刷掉。Ctrl+R 的 key 是 "r"（终端里是 readline 反向搜索），
+    // 不在此列，不会被误伤。
+    if (event.key === "F5") {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
     // 锁屏在手：界面其余部分一律不响应快捷键（输入解锁密码由遮罩自己处理）；
     // 录制加锁快捷键期间同样整段让路，否则会顺手把别的动作也触发了
     if (isLocked() || isCapturingShortcut()) return;
@@ -962,6 +1006,15 @@ async function boot(): Promise<void> {
     await onMcpConfirm(showConfirm);
   } catch {
     /* 事件桥不可用时不阻塞界面 */
+  }
+
+  // MCP 工具增删改主机后后端会广播，界面重新拉取列表，避免只改了文件却看不到
+  try {
+    await onHostsChanged(() => {
+      void reloadHosts();
+    });
+  } catch {
+    /* 事件桥不可用时静默降级：用户仍可用列表上的刷新按钮手动同步 */
   }
 }
 

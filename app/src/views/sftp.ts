@@ -8,7 +8,7 @@ import {
   type Host,
   type SftpEntry,
 } from "../api";
-import { errorText, escapeHtml, toast, type View } from "../ui";
+import { confirmDialog, errorText, escapeHtml, toast, type View } from "../ui";
 
 function parentOf(path: string): string {
   if (path === "/" || path === "." || path === "") return "/";
@@ -94,7 +94,12 @@ export function mountSftp(root: HTMLElement, host: Host): View {
         btn.addEventListener("click", async () => {
           const path = btn.dataset.delete!;
           const isDir = btn.dataset.dir === "true";
-          if (!window.confirm(`确认删除 ${path}${isDir ? " 及其全部内容" : ""}？`)) return;
+          const ok = await confirmDialog(
+            "删除远端文件",
+            `确认删除 ${path}${isDir ? " 及其全部内容" : ""}？`,
+            "删除",
+          );
+          if (!ok) return;
           try {
             await api.sftpRemove(host.id, path, isDir);
             toast("已删除");

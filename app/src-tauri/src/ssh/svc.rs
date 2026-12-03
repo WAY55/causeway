@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -464,6 +464,36 @@ pub fn start_tunnel(
     Ok((TunnelHandle { stop }, actual_port))
 }
 
+/// 非阻塞套接字上的完整写入。
+///
+/// `write_all` 遇到 `WouldBlock`（发送缓冲区满）会直接返回错误，转发循环把它当成
+/// 致命错误就会掐断连接、丢掉这段数据。这里退让重试到写完，并设一个上限避免卡死。
+fn write_all_retry<W: Write>(writer: &mut W, data: &[u8]) -> io::Result<()> {
+    const DEADLINE: Duration = Duration::from_secs(30);
+    let started = Instant::now();
+    let mut written = 0;
+    while written < data.len() {
+        match writer.write(&data[written..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "写入返回 0 字节",
+                ))
+            }
+            Ok(n) => written += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if started.elapsed() > DEADLINE {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "写入超时"));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn forward(
     mut stream: TcpStream,
     target: &Target,
@@ -485,7 +515,7 @@ fn forward(
             Ok(0) => break,
             Ok(n) => {
                 idle = false;
-                if stream.write_all(&buf[..n]).is_err() {
+                if write_all_retry(&mut stream, &buf[..n]).is_err() {
                     break;
                 }
             }
@@ -497,7 +527,8 @@ fn forward(
             Ok(0) => break,
             Ok(n) => {
                 idle = false;
-                channel.write_all(&buf[..n]).ok();
+                // 远端窗口满时同样会 WouldBlock，不能当错误吞掉
+                write_all_retry(&mut channel, &buf[..n]).ok();
                 channel.flush().ok();
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}

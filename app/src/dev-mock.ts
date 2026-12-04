@@ -68,6 +68,8 @@ interface MockHost {
 
 interface MockState {
   hosts: MockHost[];
+  /** 分组树：父路径 → 子分组顺序（与后端 groups.json 同形） */
+  groups: { order: Record<string, string[]> };
   sessions: SessionInfo[];
   history: HistoryEntry[];
   snippets: Snippet[];
@@ -119,7 +121,7 @@ function seed(): MockState {
       username: "deploy",
       auth: "password",
       privateKeyPath: "",
-      group: "生产",
+      group: "生产/华东/Web",
       tags: ["nginx"],
       note: "",
       connectTimeoutMs: 15000,
@@ -136,7 +138,7 @@ function seed(): MockState {
       username: "root",
       auth: "key",
       privateKeyPath: "~/.ssh/id_ed25519",
-      group: "生产",
+      group: "生产/华东/数据库",
       tags: ["db"],
       note: "",
       connectTimeoutMs: 15000,
@@ -232,6 +234,13 @@ function seed(): MockState {
 
   return {
     hosts,
+    groups: {
+      order: {
+        "": ["生产", "测试", "网络"],
+        生产: ["华东", "华北"],
+        "生产/华东": ["Web", "数据库"],
+      },
+    },
     sessions: [],
     history,
     snippets,
@@ -266,9 +275,58 @@ function load(): MockState {
       rememberCredentials: host.rememberCredentials ?? true,
       production: host.production ?? false,
     }));
-    return { ...base, ...saved, hosts, sessions: [] };
+    return { ...base, ...saved, hosts, groups: saved.groups ?? base.groups, sessions: [] };
   } catch {
     return base;
+  }
+}
+
+/* ------------------------------------------------------------ 分组树的浏览器版实现
+ * 只求「操作后界面正确」，不做严格的同名校验之外的边界检查；
+ * 真正的语义在 src-tauri/src/groups.rs。 */
+
+function normalizePath(path: string): string {
+  return path
+    .split("/")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join("/");
+}
+
+function joinPath(parent: string, name: string): string {
+  const clean = normalizePath(name);
+  return parent ? `${parent}/${clean}` : clean;
+}
+
+function parentOf(path: string): string {
+  const at = path.lastIndexOf("/");
+  return at < 0 ? "" : path.slice(0, at);
+}
+
+function leafOf(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+function isWithin(path: string, ancestor: string): boolean {
+  if (!ancestor) return true;
+  return path === ancestor || path.startsWith(`${ancestor}/`);
+}
+
+function ensureGroupPath(order: Record<string, string[]>, path: string): void {
+  let cursor = "";
+  for (const part of path.split("/").filter(Boolean)) {
+    const list = (order[cursor] ??= []);
+    if (!list.includes(part)) list.push(part);
+    cursor = cursor ? `${cursor}/${part}` : part;
+  }
+}
+
+/** 键前缀改写（分组改名 / 移动子树） */
+function rekeyOrder(order: Record<string, string[]>, old: string, next: string): void {
+  for (const [key, value] of Object.entries(order)) {
+    if (!isWithin(key, old)) continue;
+    delete order[key];
+    order[key === old ? next : `${next}${key.slice(old.length)}`] = value;
   }
 }
 
@@ -278,7 +336,13 @@ export function installMockBackend(): void {
     try {
       localStorage.setItem(
         STORAGE,
-        JSON.stringify({ hosts: state.hosts, history: state.history, snippets: state.snippets, ui: state.ui }),
+        JSON.stringify({
+          hosts: state.hosts,
+          groups: state.groups,
+          history: state.history,
+          snippets: state.snippets,
+          ui: state.ui,
+        }),
       );
     } catch {
       /* 忽略配额错误 */
@@ -356,6 +420,101 @@ export function installMockBackend(): void {
           return null;
         case "get_hosts":
           return state.hosts;
+        case "groups_get":
+          return state.groups;
+        case "group_create": {
+          const path = normalizePath(a.path as unknown as string);
+          if (!path) throw "分组名不能为空";
+          ensureGroupPath(state.groups.order, path);
+          save();
+          return state.groups;
+        }
+        case "group_rename": {
+          const path = normalizePath(a.path as unknown as string);
+          const name = String(a.name ?? "").trim();
+          if (!name) throw "分组名不能为空";
+          if (name.includes("/")) throw "分组名不能包含 /";
+          const parent = parentOf(path);
+          const oldName = leafOf(path);
+          const next = joinPath(parent, name);
+          if (next === path) return state.groups;
+          const siblings = state.groups.order[parent] ?? [];
+          if (siblings.includes(name)) throw `同一层级下已有分组「${name}」`;
+          const at = siblings.indexOf(oldName);
+          if (at >= 0) siblings[at] = name;
+          rekeyOrder(state.groups.order, path, next);
+          ensureGroupPath(state.groups.order, next);
+          for (const host of state.hosts) {
+            const current = normalizePath(host.group);
+            if (isWithin(current, path)) {
+              host.group = current === path ? next : `${next}${current.slice(path.length)}`;
+            }
+          }
+          const rules = state.settings.permissions.groups;
+          for (const key of Object.keys(rules)) {
+            if (!isWithin(normalizePath(key), path)) continue;
+            const rule = rules[key];
+            delete rules[key];
+            rules[key === path ? next : `${next}${key.slice(path.length)}`] = rule;
+          }
+          save();
+          return state.groups;
+        }
+        case "group_delete": {
+          const path = normalizePath(a.path as unknown as string);
+          const parent = parentOf(path);
+          const name = leafOf(path);
+          for (const key of Object.keys(state.groups.order)) {
+            if (key === path || key.startsWith(`${path}/`)) delete state.groups.order[key];
+          }
+          state.groups.order[parent] = (state.groups.order[parent] ?? []).filter(
+            (item) => item !== name,
+          );
+          for (const host of state.hosts) {
+            if (isWithin(normalizePath(host.group), path)) host.group = parent;
+          }
+          const rules = state.settings.permissions.groups;
+          for (const key of Object.keys(rules)) {
+            if (isWithin(normalizePath(key), path)) delete rules[key];
+          }
+          save();
+          return state.groups;
+        }
+        case "group_move": {
+          const path = normalizePath(a.path as unknown as string);
+          const parent = normalizePath(a.parent as unknown as string);
+          const index = Math.max(0, Number(a.index ?? 0) || 0);
+          if (isWithin(parent, path)) throw "不能把分组移动到它自己或它的子分组里";
+          const name = leafOf(path);
+          const oldParent = parentOf(path);
+          const next = joinPath(parent, name);
+          if (next !== path) {
+            if ((state.groups.order[parent] ?? []).includes(name)) {
+              throw `目标层级下已有分组「${name}」`;
+            }
+            rekeyOrder(state.groups.order, path, next);
+            for (const host of state.hosts) {
+              const current = normalizePath(host.group);
+              if (isWithin(current, path)) {
+                host.group = current === path ? next : `${next}${current.slice(path.length)}`;
+              }
+            }
+            const rules = state.settings.permissions.groups;
+            for (const key of Object.keys(rules)) {
+              if (!isWithin(normalizePath(key), path)) continue;
+              const rule = rules[key];
+              delete rules[key];
+              rules[key === path ? next : `${next}${key.slice(path.length)}`] = rule;
+            }
+          }
+          state.groups.order[oldParent] = (state.groups.order[oldParent] ?? []).filter(
+            (item) => item !== name,
+          );
+          const target = (state.groups.order[parent] ??= []);
+          if (!target.includes(name)) target.splice(Math.min(index, target.length), 0, name);
+          save();
+          return state.groups;
+        }
         case "save_host": {
           const host = a.host as unknown as MockHost;
           const password = (a.password as unknown as string) ?? "";
@@ -539,6 +698,22 @@ export function installMockBackend(): void {
           return null;
         }
         case "shell_resize":
+          return null;
+        case "shell_pending":
+          // 浏览器预览里没有真正的 pty，队列永远是空的
+          return 0;
+        case "zmodem_open_read":
+          throw "浏览器预览不支持 rz / sz";
+        case "zmodem_read_chunk":
+          return null;
+        case "zmodem_open_write": {
+          const dir = String(a.dir ?? "");
+          const name = String(a.name ?? "download");
+          return { handle: 1, path: `${dir}/${name}`, name };
+        }
+        case "zmodem_write_chunk":
+          return 0;
+        case "zmodem_close_handle":
           return null;
         case "shell_close": {
           const sessionId = a.sessionId as unknown as string;

@@ -508,12 +508,6 @@ body.resizing-row * {
   letter-spacing: 0.01em;
 }
 
-.brand-sub {
-  font-size: 11px;
-  color: var(--text-3);
-  letter-spacing: 0.04em;
-}
-
 .top-btn {
   height: 28px;
   font-size: 12px;
@@ -1929,32 +1923,83 @@ body.pane-dragging * {
   box-shadow: none;
 }
 
-/* 分组与行 */
-.group + .group {
+/* 分组树与主机行
+ *
+ * 缩进不靠 CSS 的嵌套选择器，而是渲染时按深度写 padding-left（--depth 不可靠：
+ * 层级来自路径，不是 DOM 深度）。分组头是整行的拖拽抓手，右侧按钮只在悬停时出现。 */
+.pane-list > .group + .group {
   margin-top: 8px;
 }
 
+.group-body > .group + .group {
+  margin-top: 1px;
+}
+
 .group-head {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 4px 0 6px;
-  color: var(--text-3);
-  font-size: 10.5px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  height: 26px;
+  padding-right: 4px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: 11.5px;
+  user-select: none;
+  /* 点击整行即展开/收起；拖动它则是移动分组 */
+  cursor: pointer;
 }
 
-.group-count {
+.group-head:hover {
+  background: var(--hover);
+}
+
+.group-head.is-root .gname {
+  color: var(--text-3);
+}
+
+.gtoggle {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  flex: none;
+  background: transparent;
+  border: none;
+  color: var(--text-3);
+  border-radius: var(--radius-xs);
+}
+
+.gtoggle:hover {
+  background: transparent;
+  border: none;
+  color: var(--text);
+}
+
+.gname {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: 0.01em;
+}
+
+.gcount {
+  flex: none;
   min-width: 14px;
   padding: 0 4px;
   height: 14px;
   border-radius: 999px;
   background: var(--panel-2);
+  color: var(--text-3);
   font-size: 9.5px;
   line-height: 14px;
   text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.group-head .row-actions {
+  flex: none;
 }
 
 .group-head .icon-btn {
@@ -1963,8 +2008,71 @@ body.pane-dragging * {
   opacity: 0;
 }
 
-.group:hover .group-head .icon-btn {
+.group-head:hover .icon-btn {
   opacity: 1;
+}
+
+.group-empty {
+  padding: 3px 0 6px;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+/* 拖拽：源半透明，落点分「放进 / 插到前面 / 插到后面」三种提示 */
+.is-drag-source {
+  opacity: 0.45;
+}
+
+.drop-into {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.group-head.drop-before::before,
+.group-head.drop-after::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+}
+
+.group-head.drop-before::before {
+  top: -1px;
+}
+
+.group-head.drop-after::after {
+  bottom: -1px;
+}
+
+.group-root-drop {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  margin: 8px 4px 4px;
+  height: 28px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.pane-list.is-dragging .group-root-drop {
+  display: flex;
+}
+
+.pane-list.is-dragging .host-row,
+.pane-list.is-dragging .group-head {
+  cursor: grabbing;
+}
+
+.group-root-drop.drop-into {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: none;
 }
 
 .host-row {
@@ -2236,7 +2344,9 @@ body.pane-dragging * {
 .popover-layer {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  /* 高于 modal（70）：主机编辑里的分组下拉、右键菜单都从弹窗内部弹出，
+   * 低一层就会被弹窗的白色背景盖住。toast（90）与锁屏（200）仍在上面。 */
+  z-index: 80;
   /* 全屏层只负责定位，不拦截点击，否则点「外面」会落在层上导致菜单不关 */
   pointer-events: none;
 }
@@ -2628,74 +2738,204 @@ div.field > .field-label {
   line-height: 1.6;
 }
 
-/* 分组输入联想：输入框 + 右侧展开按钮 + 浮在字段上的候选列表 */
-.combo-wrap {
-  position: relative;
-}
-.combo-wrap input {
-  padding-right: 28px;
-}
-.combo-toggle {
-  position: absolute;
-  top: 50%;
-  right: 2px;
-  transform: translateY(-50%);
-  width: 22px;
-  height: 22px;
+/* 分组选择器：触发器做成输入框高度，浮层用 popover 挂到 body 上（弹窗内不会被裁） */
+.group-trigger {
+  width: 100%;
+  height: 30px;
   min-height: 0;
+  justify-content: flex-start;
+  gap: 7px;
+  padding: 0 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+
+.group-trigger:hover {
+  background: var(--panel-2);
+  border-color: var(--border-strong);
+}
+
+.group-trigger .gt-icon {
+  display: flex;
+  flex: none;
+  color: var(--text-3);
+}
+
+.gt-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gt-value.is-empty {
+  color: var(--text-3);
+}
+
+.group-trigger .gt-caret {
+  display: flex;
+  flex: none;
+  color: var(--text-3);
+}
+
+.gp-pop {
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+}
+
+.gp-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  margin: 2px 2px 4px;
+  padding: 0 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.gp-search:focus-within {
+  border-color: var(--accent);
+}
+
+.gp-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+}
+
+.gp-search input:focus {
+  border: none;
+  box-shadow: none;
+  background: transparent;
+  outline: none;
+}
+
+.gp-tree {
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.gp-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding-right: 6px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.gp-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.gp-row.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.gp-caret {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: var(--text-3);
+  border-radius: var(--radius-xs);
+}
+
+.gp-caret:not(.is-leaf):hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.gp-icon {
+  display: flex;
+  flex: none;
+  color: var(--text-3);
+}
+
+.gp-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gp-count {
+  flex: none;
+  color: var(--text-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gp-add {
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  flex: none;
   padding: 0;
   border: none;
   background: transparent;
   color: var(--text-3);
+  opacity: 0;
 }
-.combo-toggle:hover {
-  background: transparent;
+
+.gp-row:hover .gp-add {
+  opacity: 1;
+}
+
+.gp-add:hover {
+  background: var(--panel-3);
+  border: none;
   color: var(--text);
 }
-.combo-menu {
-  position: absolute;
-  top: calc(100% + 3px);
-  left: 0;
-  right: 0;
-  z-index: 6;
-  max-height: 184px;
-  overflow-y: auto;
-  padding: 3px;
-  background: var(--panel);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow);
+
+.gp-foot {
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border);
 }
-.combo-menu[hidden] {
-  display: none;
-}
-.combo-option {
+
+.gp-foot button {
   width: 100%;
-  height: auto;
-  min-height: 26px;
+  height: 26px;
+  min-height: 0;
   justify-content: flex-start;
-  gap: 7px;
-  padding: 4px 7px;
+  gap: 6px;
+  padding: 0 7px;
   border: none;
   background: transparent;
   color: var(--text-2);
   font-size: 12px;
-  text-align: left;
 }
-.combo-option:hover,
-.combo-option.active {
+
+.gp-foot button:hover {
   background: var(--hover);
-  border-color: transparent;
+  border: none;
   color: var(--text);
-}
-.combo-option .icon {
-  flex: none;
-  color: var(--text-3);
-}
-.combo-option span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .modal-body {
@@ -2812,6 +3052,116 @@ label.field .field-hint {
   to {
     opacity: 1;
     transform: none;
+  }
+}
+
+/* ZMODEM 传输进度：右下角一叠卡片。
+   放在 toast 上方（toast 占 34–70px），传输期间两者同时出现也不会叠字。 */
+.xfer-stack {
+  position: fixed;
+  right: 16px;
+  bottom: 78px;
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 320px;
+  pointer-events: none;
+}
+
+.xfer {
+  pointer-events: auto;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  animation: toast-in 0.16s ease;
+}
+
+.xfer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.xfer-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+}
+
+.xfer-tag.up {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.xfer-tag.down {
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+
+.xfer-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.xfer-cancel {
+  flex: none;
+  padding: 2px 7px;
+  font-size: 11px;
+  color: var(--text-2);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+
+.xfer-cancel:hover {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.xfer-bar {
+  height: 4px;
+  margin: 8px 0 6px;
+  background: var(--panel-3);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.xfer-bar i {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  border-radius: 2px;
+  transition: width 0.2s linear;
+}
+
+/* 远端没报文件大小（sz 不带 size）时用不确定态 */
+.xfer-bar.unknown i {
+  width: 35%;
+  animation: xfer-slide 1.1s ease-in-out infinite;
+}
+
+.xfer-meta {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes xfer-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(320%);
   }
 }
 

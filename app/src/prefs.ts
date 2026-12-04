@@ -72,6 +72,10 @@ export interface UiPrefs {
   termFontSize: number;
   /** 底部停靠区当前显示的标签 */
   bottomTab: PaneKey | null;
+  /** 主机窗格里收起的分组（存路径，改名后会留下无效项，无害） */
+  hostsCollapsed: string[];
+  /** rz/sz 下载时上次选的目录，下次弹目录框默认落在这里；空串 = 用系统默认 */
+  downloadDir: string;
 }
 
 export const LAYOUT_PRESETS: Array<{
@@ -135,6 +139,8 @@ export function defaultPrefs(): UiPrefs {
     captureTerminalHistory: true,
     termFontSize: TERM_FONT_DEFAULT,
     bottomTab: "history",
+    hostsCollapsed: [],
+    downloadDir: "",
   };
 }
 
@@ -192,6 +198,20 @@ export function normalizePrefs(raw: unknown): UiPrefs {
   }
   // 老配置没有这个字段：回落默认字号即可，不做版本迁移
   base.termFontSize = clampFontSize(source.termFontSize);
+
+  if (typeof source.downloadDir === "string") base.downloadDir = source.downloadDir.trim();
+
+  // 主机分组折叠状态：只认字符串路径，顺手去重（旧路径找不到分组时自然被忽略）。
+  // 空串是「未分组」这一伪分组的路径，必须保留，不能按 falsy 过滤掉。
+  if (Array.isArray(source.hostsCollapsed)) {
+    base.hostsCollapsed = Array.from(
+      new Set(
+        source.hostsCollapsed
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim()),
+      ),
+    );
+  }
 
   // v1 的左侧窗格叫 sessions（会话 + 主机两段）；v2 起改为 hosts。
   // 把旧字段的显隐/停靠位继承过来，用户升级后布局不会跳回默认。

@@ -38,6 +38,11 @@ pub fn runtime_path() -> PathBuf {
     data_dir().join("runtime.json")
 }
 
+/// 分组树（父路径 → 子分组顺序）
+pub fn groups_path() -> PathBuf {
+    data_dir().join("groups.json")
+}
+
 /// 历史命令（最近执行的命令，供「历史命令」窗格使用）
 pub fn history_path() -> PathBuf {
     data_dir().join("history.json")

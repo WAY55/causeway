@@ -14,6 +14,7 @@ import { emitBus, onBus } from "../bus";
 import { applyLockState, captureShortcut, lockNow } from "../lock";
 import { LEVELS, LEVEL_NAME, resolvePermission } from "../permissions";
 import { getPrefs, updatePrefs } from "../prefs";
+import { declaredPaths, displayPath } from "../stores/groups";
 import { applyTheme, systemPrefersLight, THEMES, type ThemeChoice } from "../theme";
 import { dialog, errorText, escapeHtml, toast, type View } from "../ui";
 import { openHostEditor } from "./host-editor";
@@ -29,14 +30,17 @@ function levelOptions(selected: PermissionLevel): string {
   ).join("");
 }
 
-/** 分组名：主机里用到的 + 已单独配置过的，去重排序 */
-function collectGroups(hosts: Host[], permissions: Permissions): string[] {
+/** 分组名：主机里用到的 + 已单独配置过的 + 显式建出来（可能是空的） */
+function collectGroups(hosts: Host[], permissions: Permissions, declared: string[] = []): string[] {
   const names = new Set<string>();
   for (const host of hosts) {
     const name = host.group.trim();
     if (name) names.add(name);
   }
   for (const name of Object.keys(permissions.groups)) {
+    if (name.trim()) names.add(name);
+  }
+  for (const name of declared) {
     if (name.trim()) names.add(name);
   }
   return Array.from(names).sort((a, b) => a.localeCompare(b, "zh-Hans-CN"));
@@ -356,7 +360,7 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
   /* ---------------------------------------------------------- 分组 / 主机 */
 
   const renderGroups = () => {
-    const names = collectGroups(hosts, draft);
+    const names = collectGroups(hosts, draft, declaredPaths());
     if (!names.length) {
       groupWrap.innerHTML = `<div class="hint">还没有分组。在主机编辑里填了「分组」后，这里会出现对应的一行。</div>`;
       return;
@@ -373,9 +377,9 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
             return `<div class="perm-row ${custom ? "is-custom" : "is-inherit"}" data-group="${escapeHtml(
               name,
             )}">
-              <span class="perm-name">${escapeHtml(name)}</span>
+              <span class="perm-name">${escapeHtml(displayPath(name))}</span>
               <select data-mode aria-label="分组「${escapeHtml(name)}」的取值方式">
-                <option value="inherit"${custom ? "" : " selected"}>继承全局</option>
+                <option value="inherit"${custom ? "" : " selected"}>继承上级</option>
                 <option value="custom"${custom ? " selected" : ""}>单独配置</option>
               </select>
               <select data-level aria-label="分组「${escapeHtml(name)}」的权限等级"${
@@ -453,7 +457,7 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
                 LEVEL_NAME[effective.level],
               )}">
               <span class="perm-name">${escapeHtml(host.name)}</span>
-              <span class="perm-tag">${escapeHtml(host.group.trim() || "未分组")}</span>
+              <span class="perm-tag">${escapeHtml(host.group.trim() ? displayPath(host.group.trim()) : "未分组")}</span>
               <span class="perm-mode">${custom ? "单独配置" : "继承分组"}</span>
               <span class="perm-effect">${escapeHtml(LEVEL_NAME[effective.level])}</span>
               <span class="perm-action">调整</span>

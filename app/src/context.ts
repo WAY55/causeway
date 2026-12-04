@@ -13,7 +13,10 @@ export interface AppContext {
   openSession(host: Host): Promise<void>;
   openTool(hostId: string, tool: ToolKey): void;
   openSettings(): void;
-  editHost(host: Host | null): Promise<void>;
+  /** preset.group 用来从分组的右键菜单里「在此分组新建主机」 */
+  editHost(host: Host | null, preset?: { group?: string }): Promise<void>;
+  /** 拖拽主机换分组：只改 group，其余配置不动 */
+  moveHostToGroup(host: Host, group: string): Promise<void>;
   duplicateHost(host: Host): Promise<void>;
   deleteHost(host: Host): Promise<void>;
 }

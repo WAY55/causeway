@@ -60,7 +60,13 @@ export interface EffectivePermission {
   sourceLabel: string;
 }
 
-/** 主机级未设置时传 `inheritRule`（默认就是继承） */
+/**
+ * 主机级未设置时传 `inheritRule`（默认就是继承）。
+ *
+ * 分组可以有多级（`生产/华东/Web`）：从最具体的一级沿 `/` 逐级向上找，
+ * 第一个「单独配置」的祖先生效。与 `perm.rs::Permissions::resolve` 同语义，
+ * 只服务界面展示，真正的拦截在后端。
+ */
 export function resolvePermission(
   permissions: Permissions,
   group: string,
@@ -69,10 +75,14 @@ export function resolvePermission(
   if (rule.mode === "custom") {
     return { level: rule.level, source: "host", sourceLabel: "主机单独配置" };
   }
-  const key = group.trim();
-  const groupRule = key ? permissions.groups[key] : undefined;
-  if (groupRule && groupRule.mode === "custom") {
-    return { level: groupRule.level, source: "group", sourceLabel: `分组「${key}」` };
+  let cursor = group.trim().replace(/^\/+|\/+$/g, "");
+  while (cursor) {
+    const groupRule = permissions.groups[cursor];
+    if (groupRule && groupRule.mode === "custom") {
+      return { level: groupRule.level, source: "group", sourceLabel: `分组「${cursor}」` };
+    }
+    const at = cursor.lastIndexOf("/");
+    cursor = at > 0 ? cursor.slice(0, at) : "";
   }
   return { level: permissions.global, source: "global", sourceLabel: "全局" };
 }

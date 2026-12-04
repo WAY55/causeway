@@ -22,8 +22,15 @@ export interface Permissions {
   blacklist: string[];
 }
 
-export interface Host {
-  id: string;
+/**
+ * 分组树。分组用路径标识（`生产/华东/Web`），这里只存「父路径 → 子分组名」的顺序。
+ * 出现在键或值里的分组即存在（允许空分组）；只出现在主机 group 字段里的路径也会渲染。
+ */
+export interface GroupBook {
+  order: Record<string, string[]>;
+}
+
+export interface Host {  id: string;
   name: string;
   host: string;
   port: number;
@@ -126,6 +133,24 @@ export interface McpStatus {
 
 export type SessionStatus = "connecting" | "open" | "closed";
 
+/** rz 上传用：后端打开的一个本地文件句柄 */
+export interface ZmodemFileInfo {
+  handle: number;
+  name: string;
+  size: number;
+  /** epoch 秒，取不到为 0 */
+  mtime: number;
+  mode: number;
+}
+
+/** sz 下载用：后端已经建好的目标文件 */
+export interface ZmodemTarget {
+  handle: number;
+  path: string;
+  /** 实际落盘的名字（同名时会自动加序号） */
+  name: string;
+}
+
 /** 一个终端会话。id 与主机解耦，同一主机可以并存多个会话。 */
 export interface SessionInfo {
   id: string;
@@ -187,6 +212,17 @@ export const api = {
   /** 复制主机：后端生成新 id、副本名称和口令副本 */
   duplicateHost: (hostId: string) => invoke<Host>("duplicate_host", { hostId }),
   deleteHost: (hostId: string) => invoke<void>("delete_host", { hostId }),
+
+  /** 分组树：只读快照，增删改名都由后端同时改写主机与分组级权限 */
+  groupsGet: () => invoke<GroupBook>("groups_get"),
+  /** path 可以是多级路径（`生产/华东`），缺的层级会一并建出来 */
+  groupCreate: (path: string) => invoke<GroupBook>("group_create", { path }),
+  groupRename: (path: string, name: string) =>
+    invoke<GroupBook>("group_rename", { path, name }),
+  groupDelete: (path: string) => invoke<GroupBook>("group_delete", { path }),
+  /** 把分组移到 parent 层第 index 位；同父级时就是排序 */
+  groupMove: (path: string, parent: string, index: number) =>
+    invoke<GroupBook>("group_move", { path, parent, index }),
   /** 临时记下口令（只在本进程内存里，不写密钥环） */
   unlockHost: (hostId: string, password: string) =>
     invoke<void>("unlock_host", { hostId, password }),
@@ -222,6 +258,20 @@ export const api = {
   shellResize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("shell_resize", { sessionId, cols, rows }),
   shellClose: (sessionId: string) => invoke<void>("shell_close", { sessionId }),
+  /** 后端还没写进 pty 的字节数（ZMODEM 上传做背压用） */
+  shellPending: (sessionId: string) => invoke<number>("shell_pending", { sessionId }),
+
+  /** ZMODEM：打开本地文件准备上传 */
+  zmodemOpenRead: (path: string) => invoke<ZmodemFileInfo>("zmodem_open_read", { path }),
+  /** 读下一块；返回 null 表示文件读完 */
+  zmodemReadChunk: (handle: number, length: number) =>
+    invoke<string | null>("zmodem_read_chunk", { handle, length }),
+  /** ZMODEM：在 dir 下建一个新文件准备接收，同名自动加序号 */
+  zmodemOpenWrite: (dir: string, name: string) =>
+    invoke<ZmodemTarget>("zmodem_open_write", { dir, name }),
+  zmodemWriteChunk: (handle: number, data: string) =>
+    invoke<number>("zmodem_write_chunk", { handle, data }),
+  zmodemCloseHandle: (handle: number) => invoke<void>("zmodem_close_handle", { handle }),
   sessionList: () => invoke<SessionInfo[]>("session_list"),
   sessionRename: (sessionId: string, title: string) =>
     invoke<SessionInfo>("session_rename", { sessionId, title }),

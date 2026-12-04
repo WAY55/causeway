@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,6 +121,12 @@ pub enum ShellCmd {
 
 pub struct ShellHandle {
     pub tx: mpsc::Sender<ShellCmd>,
+    /// 已经交给后端、但还没写进 pty 的字节数。
+    ///
+    /// 非阻塞 SSH 通道的窗口会满：窗口满时 `write` 只写进去一部分，
+    /// 剩下的留在队列里等下一轮。前端（ZMODEM 上传）据此做背压，
+    /// 否则几 GB 的文件会整块堆在这个队列里。
+    pub pending: Arc<AtomicUsize>,
 }
 
 /// 启动交互式终端线程。
@@ -139,10 +145,12 @@ where
     F: Fn(&str, &str) + Send + 'static,
 {
     let (tx, rx) = mpsc::channel::<ShellCmd>();
+    let pending = Arc::new(AtomicUsize::new(0));
+    let queue = pending.clone();
     let id = session_id.clone();
     thread::spawn(move || {
         let notify = |status: &str, message: &str| on_state(status, message);
-        if let Err(e) = run_shell(&app, &session_id, &target, cols, rows, rx, &notify) {
+        if let Err(e) = run_shell(&app, &session_id, &target, cols, rows, rx, queue, &notify) {
             log_error!("终端 {session_id} 结束: {e}");
             notify("closed", &e.to_string());
             let _ = app.emit(
@@ -158,7 +166,7 @@ where
         );
     });
     log_info!("终端已启动: {id}");
-    ShellHandle { tx }
+    ShellHandle { tx, pending }
 }
 
 fn run_shell(
@@ -168,6 +176,7 @@ fn run_shell(
     cols: u32,
     rows: u32,
     rx: mpsc::Receiver<ShellCmd>,
+    pending: Arc<AtomicUsize>,
     notify: &dyn Fn(&str, &str),
 ) -> AppResult<()> {
     let session = open_session(target)?;
@@ -178,8 +187,13 @@ fn run_shell(
     notify("open", "");
 
     let mut buf = [0u8; 8192];
+    // 窗口满时写不完的输入留在这里，下一轮接着写。终端键入偶尔丢几个字节
+    // 用户看不出来，ZMODEM 的数据块丢一个字节就是坏包，所以必须缓冲。
+    let mut outbox: Vec<u8> = Vec::new();
     loop {
         let mut idle = true;
+        // 通道窗口满、一个字节都写不进去：本轮要歇一下，否则会原地空转
+        let mut stalled = false;
 
         loop {
             match channel.read(&mut buf) {
@@ -209,10 +223,7 @@ fn run_shell(
         while let Ok(cmd) = rx.try_recv() {
             idle = false;
             match cmd {
-                ShellCmd::Input(data) => {
-                    channel.write_all(&data).ok();
-                    channel.flush().ok();
-                }
+                ShellCmd::Input(data) => outbox.extend_from_slice(&data),
                 ShellCmd::Resize(c, r) => {
                     channel.request_pty_size(c, r, None, None).ok();
                 }
@@ -225,8 +236,34 @@ fn run_shell(
             }
         }
 
+        if !outbox.is_empty() {
+            let mut written = 0;
+            while written < outbox.len() {
+                match channel.write(&outbox[written..]) {
+                    Ok(0) => break,
+                    Ok(n) => written += n,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        channel.send_eof().ok();
+                        channel.wait_close().ok();
+                        session.disconnect(None, "", None).ok();
+                        return Ok(());
+                    }
+                }
+            }
+            if written > 0 {
+                outbox.drain(..written);
+                channel.flush().ok();
+            }
+            pending.store(outbox.len(), Ordering::Relaxed);
+            stalled = written == 0 && !outbox.is_empty();
+        }
+
         if idle {
             thread::sleep(Duration::from_millis(4));
+        } else if stalled {
+            // 只歇 1ms：写队列卡住时也要让读方向保持吞吐
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }

@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use tauri::State;
 
 use crate::autostart::AutostartState;
+use crate::groups::{self, GroupBook};
 use crate::mcp;
 use crate::mcp::tools::target_for;
 use crate::model::{HistoryEntry, Host, LockState, SessionInfo, Settings, Snippet, TunnelInfo};
@@ -177,6 +178,139 @@ pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(
         log_info!("删除主机时停止了 {stopped} 条隧道");
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------ 分组
+
+/// 分组树只有一份 `order`（父路径 → 子分组顺序）。增删改名的判定都在
+/// `groups.rs`，这里负责把「主机所属分组」与「分组级权限规则」一并搬过去，
+/// 三者要么一起改、要么都不动（先算好新书，再依次落盘）。
+
+fn group_snapshot(state: &Arc<AppState>) -> GroupBook {
+    state.groups.lock().unwrap().clone()
+}
+
+/// 把「只出现在主机 group 字段里」的分组补进分组树。
+///
+/// MCP 建主机、手改 hosts.json 都可能留下没有登记顺序的路径；不补进来的话
+/// 这些分组在树里看得见，却改名/移动/删除时被判「不存在」。
+fn sync_groups_with_hosts(state: &Arc<AppState>, book: &mut GroupBook) -> bool {
+    let hosts = state.hosts.lock().unwrap();
+    let mut changed = false;
+    for host in hosts.iter() {
+        let path = groups::normalize(&host.group);
+        if !path.is_empty() && book.ensure(&path) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn commit_groups(state: &Arc<AppState>, book: GroupBook) -> Result<GroupBook, String> {
+    store::save_groups(&book).map_err(|e| e.to_string())?;
+    *state.groups.lock().unwrap() = book.clone();
+    Ok(book)
+}
+
+fn move_hosts_and_permissions(
+    state: &Arc<AppState>,
+    old: &str,
+    new: &str,
+    flatten: bool,
+    drop_rules: bool,
+) -> Result<usize, String> {
+    let changed = {
+        let mut hosts = state.hosts.lock().unwrap();
+        let changed = groups::rewrite_hosts(&mut hosts, old, new, flatten);
+        if changed > 0 {
+            store::save_hosts(&hosts).map_err(|e| e.to_string())?;
+        }
+        changed
+    };
+    {
+        let mut settings = state.settings.lock().unwrap();
+        let touched = groups::rewrite_permission_groups(
+            &mut settings.permissions.groups,
+            old,
+            if drop_rules { None } else { Some(new) },
+        );
+        if touched {
+            store::save_settings(&settings).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn groups_get(state: State<'_, Arc<AppState>>) -> GroupBook {
+    group_snapshot(&state)
+}
+
+/// 新建分组。`path` 可以是 `生产/华东` 这样的多级路径，缺的层级一并建出来。
+#[tauri::command]
+pub fn group_create(state: State<'_, Arc<AppState>>, path: String) -> Result<GroupBook, String> {
+    let mut book = group_snapshot(&state);
+    sync_groups_with_hosts(&state, &mut book);
+    let path = book.create(&path).map_err(|e| e.to_string())?;
+    let book = commit_groups(&state, book)?;
+    log_info!("已新建分组 {}", path);
+    Ok(book)
+}
+
+#[tauri::command]
+pub fn group_rename(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    name: String,
+) -> Result<GroupBook, String> {
+    let path = groups::normalize(&path);
+    let mut book = group_snapshot(&state);
+    let synced = sync_groups_with_hosts(&state, &mut book);
+    let new_path = book.rename(&path, &name).map_err(|e| e.to_string())?;
+    if new_path == path {
+        // 名字没变：如果顺手补登记了隐式分组，也要落盘
+        return if synced { commit_groups(&state, book) } else { Ok(book) };
+    }
+    move_hosts_and_permissions(&state, &path, &new_path, false, false)?;
+    let book = commit_groups(&state, book)?;
+    log_info!("分组已重命名：{path} → {new_path}");
+    Ok(book)
+}
+
+/// 删除分组及其子分组。里面的主机与直接子分组一起落到上一级，
+/// 不会因为删掉一层目录就把主机也删了。
+#[tauri::command]
+pub fn group_delete(state: State<'_, Arc<AppState>>, path: String) -> Result<GroupBook, String> {
+    let path = groups::normalize(&path);
+    let mut book = group_snapshot(&state);
+    sync_groups_with_hosts(&state, &mut book);
+    let fallback = book.delete(&path).map_err(|e| e.to_string())?;
+    let changed = move_hosts_and_permissions(&state, &path, &fallback, true, true)?;
+    let book = commit_groups(&state, book)?;
+    log_info!("已删除分组 {path}（{} 台主机移到「{}」）", changed, if fallback.is_empty() { "未分组" } else { &fallback });
+    Ok(book)
+}
+
+/// 移动分组：`parent` 是目标父路径，`index` 是它在目标层子分组列表里的位置。
+#[tauri::command]
+pub fn group_move(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    parent: String,
+    index: usize,
+) -> Result<GroupBook, String> {
+    let path = groups::normalize(&path);
+    let mut book = group_snapshot(&state);
+    sync_groups_with_hosts(&state, &mut book);
+    let new_path = book
+        .move_to(&path, &parent, index)
+        .map_err(|e| e.to_string())?;
+    if new_path != path {
+        move_hosts_and_permissions(&state, &path, &new_path, false, false)?;
+    }
+    let book = commit_groups(&state, book)?;
+    log_info!("分组已移动：{path} → {new_path}");
+    Ok(book)
 }
 
 /// 停掉某主机名下的全部隧道。删除主机时调用，避免端口泄漏。
@@ -554,6 +688,15 @@ pub fn shell_write(
         .tx
         .send(svc::ShellCmd::Input(bytes))
         .map_err(|_| "会话已关闭".to_string())
+}
+
+#[tauri::command]
+pub fn shell_pending(state: State<'_, Arc<AppState>>, session_id: String) -> Result<u64, String> {
+    let shells = state.shells.lock().unwrap();
+    let handle = shells.get(&session_id).ok_or("会话不存在")?;
+    Ok(handle
+        .pending
+        .load(std::sync::atomic::Ordering::Relaxed) as u64)
 }
 
 #[tauri::command]

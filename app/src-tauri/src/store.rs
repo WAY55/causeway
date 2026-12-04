@@ -4,6 +4,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
+use crate::groups::GroupBook;
 use crate::model::{HistoryEntry, Host, RuntimeInfo, Settings, Snippet};
 use crate::paths;
 use crate::{log_error, log_info, log_warn};
@@ -130,6 +131,15 @@ pub fn save_hosts(hosts: &[Host]) -> AppResult<()> {
     Ok(())
 }
 
+/// 分组树：文件缺失或损坏都退回「没有显式分组」，界面仍会按主机的 group 字段渲染
+pub fn load_groups() -> GroupBook {
+    load_json(paths::groups_path(), "groups.json")
+}
+
+pub fn save_groups(book: &GroupBook) -> AppResult<()> {
+    save_json(paths::groups_path(), book)
+}
+
 pub fn load_settings() -> Settings {
     let path = paths::settings_path();
     if !path.exists() {
@@ -247,9 +257,7 @@ fn save_json<T: serde::Serialize>(path: std::path::PathBuf, value: &T) -> AppRes
 
 pub fn load_history() -> Vec<HistoryEntry> {
     load_json(paths::history_path(), "history.json")
-}
-
-pub fn save_history(history: &[HistoryEntry]) -> AppResult<()> {
+}pub fn save_history(history: &[HistoryEntry]) -> AppResult<()> {
     save_json(paths::history_path(), &history)
 }
 

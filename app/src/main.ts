@@ -29,6 +29,7 @@ import { createHistoryPane } from "./panes/history-pane";
 import { createHostsPane } from "./panes/hosts-pane";
 import { createSnippetsPane } from "./panes/snippets-pane";
 import { LEVEL_NAME } from "./permissions";
+import { bindHostsRefresher, reloadGroups } from "./stores/groups";
 import {
   flushPrefs,
   getPrefs,
@@ -76,7 +77,6 @@ app.innerHTML = `
     <div class="brand">
       <span class="brand-dot"></span>
       <span class="brand-name">Causeway</span>
-      <span class="brand-sub">SSH 工作台</span>
     </div>
     <nav class="menubar" id="menubar" role="menubar" aria-label="主菜单">
       <button type="button" class="menu-trigger" data-menu="session" role="menuitem" aria-haspopup="menu">会话</button>
@@ -125,6 +125,9 @@ async function reloadHosts(): Promise<void> {
   hosts = await api.getHosts();
   emitBus("hosts");
 }
+
+// 分组改名/移动/删除会连带改写主机上的 group 字段：操作完成后由 store 回调这里重拉
+bindHostsRefresher(reloadHosts);
 
 /**
  * 把用户刚输入的口令落到该去的地方：勾了「记住」进密钥环，否则只留内存。
@@ -202,11 +205,24 @@ async function openSession(host: Host): Promise<void> {
   await connectWithCredentialRetry(id, host);
 }
 
-async function editHost(host: Host | null): Promise<void> {
-  const result = await openHostEditor(host);
+async function editHost(host: Host | null, preset?: { group?: string }): Promise<void> {
+  const result = await openHostEditor(host, preset);
   if (!result) return;
   await reloadHosts();
   if (result === "deleted") toast("主机已删除");
+}
+
+/** 拖拽主机到别的分组：只改 group 字段，其余配置与口令保持不动 */
+async function moveHostToGroup(host: Host, group: string): Promise<void> {
+  try {
+    const saved = await api.saveHost({ ...host, group });
+    const index = hosts.findIndex((item) => item.id === saved.id);
+    if (index >= 0) hosts[index] = saved;
+    else hosts.push(saved);
+    emitBus("hosts");
+  } catch (error) {
+    toast(errorText(error), true);
+  }
 }
 
 async function duplicateHost(host: Host): Promise<void> {
@@ -248,6 +264,7 @@ Object.assign(ctx, {
   },
   openSettings: () => workspace.openSettings(),
   editHost,
+  moveHostToGroup,
   duplicateHost,
   deleteHost,
 });
@@ -981,7 +998,7 @@ async function boot(): Promise<void> {
   applyTheme(getPrefs().theme);
 
   try {
-    await Promise.all([reloadHosts(), loadHistory(), loadSnippets()]);
+    await Promise.all([reloadHosts(), reloadGroups(), loadHistory(), loadSnippets()]);
   } catch (error) {
     app.insertAdjacentHTML(
       "beforeend",
@@ -1012,6 +1029,7 @@ async function boot(): Promise<void> {
   try {
     await onHostsChanged(() => {
       void reloadHosts();
+      void reloadGroups();
     });
   } catch {
     /* 事件桥不可用时静默降级：用户仍可用列表上的刷新按钮手动同步 */

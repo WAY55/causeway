@@ -27,6 +27,7 @@ import { getPrefs } from "./prefs";
 import { pushHistory } from "./stores/history";
 import { detectTerminal, resolveTheme, terminalTheme, type TerminalProfile } from "./theme";
 import { dialog, errorText, escapeHtml, toast } from "./ui";
+import { ZmodemChannel } from "./zmodem";
 
 const FONT_FAMILY = 'ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Courier New", monospace';
 
@@ -39,6 +40,8 @@ interface TermEntry {
   tracker: LineTracker;
   /** 后端协商到的终端类型决定的配色档位，连上之后以 SessionInfo.term 为准 */
   profile: TerminalProfile;
+  /** rz / sz 的 ZMODEM 桥接：所有输出都要先经过它再上屏 */
+  zmodem: ZmodemChannel;
   /** 断开提示只写一次 */
   notified: boolean;
 }
@@ -123,7 +126,11 @@ export class Sessions {
   async init(): Promise<void> {
     this.disposers.push(
       await onSshData((sessionId, bytes) => {
-        this.terms.get(sessionId)?.term.write(bytes);
+        const entry = this.terms.get(sessionId);
+        if (!entry) return;
+        // 先过 ZMODEM 探测器：普通输出它会原样交回（to_terminal），
+        // 远端 rz / sz 的握手帧则被它吃掉，不会在屏幕上刷乱码
+        entry.zmodem.consume(bytes);
       }),
     );
     this.disposers.push(
@@ -281,6 +288,7 @@ export class Sessions {
       /* 后端可能已断开 */
     }
     const entry = this.terms.get(id);
+    entry?.zmodem.dispose();
     entry?.term.dispose();
     entry?.el.remove();
     this.terms.delete(id);
@@ -402,6 +410,18 @@ export class Sessions {
       search,
       tracker: new LineTracker(),
       profile,
+      // 每次 connect 都复用同一个终端实例，探测器也跟着复用：
+      // 断线重连后不用重新初始化，rz / sz 照样能用
+      zmodem: new ZmodemChannel({
+        writeTerminal: (data) => term.write(data),
+        writePty: (data) => {
+          void api.shellWrite(id, bytesToBase64(data)).catch(() => undefined);
+        },
+        pendingBytes: () => api.shellPending(id),
+        onBusyChange: (busy) => {
+          if (!busy) window.requestAnimationFrame(() => term.focus());
+        },
+      }),
       notified: false,
     };
     this.terms.set(id, entry);
@@ -420,6 +440,12 @@ export class Sessions {
     term.writeln(`\x1b[2m正在连接 ${host.username}@${host.host}:${host.port} …\x1b[0m`);
 
     term.onData((data) => {
+      // 传输期间整条通道归 ZMODEM 用，敲键盘只会把二进制流冲坏；
+      // 只放行 Ctrl+C（取消传输）
+      if (entry.zmodem.isBusy()) {
+        entry.zmodem.onUserKey(data);
+        return;
+      }
       void api
         .shellWrite(id, bytesToBase64(new TextEncoder().encode(data)))
         .catch(() => undefined);
@@ -509,6 +535,8 @@ export class Sessions {
     }
     if (entry && !entry.notified) {
       entry.notified = true;
+      // 连接断了，正在跑的 rz / sz 不可能再继续，先把进度卡片收掉
+      entry.zmodem.abortTransfer();
       const suffix = reason ? `：${reason}` : "";
       entry.term.write(`\r\n\x1b[2m[连接已断开${suffix}]\x1b[0m\r\n`);
     }

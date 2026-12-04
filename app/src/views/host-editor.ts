@@ -9,6 +9,7 @@ import {
   secretInputHtml,
   toast,
 } from "../ui";
+import { bindGroupPicker, groupPickerHtml } from "./group-picker";
 
 const empty = (): Host => ({
   id: "",
@@ -34,17 +35,13 @@ const empty = (): Host => ({
  * 关闭方式只有两个显式入口（右上角关闭、底部取消）：遮罩点击一律不关，
  * 表单里填了半截也能失手点空白处就丢掉。
  */
-export async function openHostEditor(source: Host | null): Promise<"saved" | "deleted" | null> {
-  const host = source ? { ...source } : empty();
-  // 已有分组取自全部主机；读取失败就退化成纯输入框，不拦编辑
-  const groups = await api
-    .getHosts()
-    .then((list) =>
-      Array.from(new Set(list.map((h) => h.group.trim()).filter(Boolean))).sort((a, b) =>
-        a.localeCompare(b, "zh-CN"),
-      ),
-    )
-    .catch(() => [] as string[]);
+export async function openHostEditor(
+  source: Host | null,
+  preset?: { group?: string },
+): Promise<"saved" | "deleted" | null> {
+  const host = source ? { ...source } : { ...empty(), group: preset?.group ?? "" };
+  // 分组选择器要画整棵树：主机里的隐式分组 + groups.json 里的空分组都要出现
+  const hosts = await api.getHosts().catch(() => [] as Host[]);
   return new Promise((resolve) => {
     const mask = document.createElement("div");
     mask.className = "modal-mask";
@@ -85,14 +82,7 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
           <input id="he-key" value="${escapeHtml(host.privateKeyPath)}" placeholder="~/.ssh/id_ed25519" />
         </label>
         <div class="grid-2">
-          <div class="field combo-field">
-            <span class="field-label">分组</span>
-            <div class="combo-wrap">
-              <input id="he-group" value="${escapeHtml(host.group)}" placeholder="选择或输入分组" />
-              <button type="button" class="combo-toggle" id="he-group-toggle" title="全部分组" aria-label="全部分组">${icon("down", 12)}</button>
-              <div class="combo-menu" id="he-group-menu" hidden></div>
-            </div>
-          </div>
+          ${groupPickerHtml(host.group)}
           <label class="field"><span>标签（逗号分隔）</span><input id="he-tags" value="${escapeHtml(host.tags.join(", "))}" /></label>
         </div>
         <label class="field"><span>备注</span><textarea id="he-note" rows="2">${escapeHtml(host.note)}</textarea></label>
@@ -186,6 +176,8 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
     permLevel.value = host.permission.level;
 
     let settings: Settings | null = null;
+    /** 分组选择器在下面创建；权限提示要读它当前选中的路径 */
+    let groupPicker: { getValue: () => string } | null = null;
     /** 生效值由全局 / 分组 / 主机三级推算，和列表里看到的一致 */
     const syncPermHint = () => {
       const custom = permMode.value === "custom";
@@ -196,10 +188,14 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
           : "权限：继承所属分组（无法读取全局设置）";
         return;
       }
-      permHint.textContent = effectiveHint(settings.permissions, q<HTMLInputElement>("he-group").value, {
-        mode: custom ? "custom" : "inherit",
-        level: permLevel.value as PermissionLevel,
-      });
+      permHint.textContent = effectiveHint(
+        settings.permissions,
+        groupPicker?.getValue() ?? host.group,
+        {
+          mode: custom ? "custom" : "inherit",
+          level: permLevel.value as PermissionLevel,
+        },
+      );
     };
     void api
       .getSettings()
@@ -211,102 +207,18 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
     permMode.addEventListener("change", syncPermHint);
     permLevel.addEventListener("change", syncPermHint);
 
-    /* -------------------------------------------------- 分组联想
-       输入时按前缀过滤已有分组（前缀优先、包含次之），也允许直接输入新名字。 */
-    const groupInput = q<HTMLInputElement>("he-group");
-    const groupMenu = q<HTMLElement>("he-group-menu");
-    const groupToggle = q<HTMLElement>("he-group-toggle");
-    let activeIndex = -1;
-
-    const byName = (a: string, b: string) => a.localeCompare(b, "zh-CN");
-    const renderGroupOptions = (query: string) => {
-      const text = query.trim().toLowerCase();
-      let options: string[];
-      if (!text) {
-        options = groups;
-      } else {
-        const prefixed = groups.filter((g) => g.toLowerCase().startsWith(text)).sort(byName);
-        const contained = groups
-          .filter((g) => !g.toLowerCase().startsWith(text) && g.toLowerCase().includes(text))
-          .sort(byName);
-        options = [...prefixed, ...contained];
-      }
-      activeIndex = -1;
-      groupMenu.innerHTML = options
-        .map(
-          (g) =>
-            `<button type="button" class="combo-option" data-group="${escapeHtml(g)}">${icon("host", 12)}<span>${escapeHtml(g)}</span></button>`,
-        )
-        .join("");
-      groupMenu.hidden = options.length === 0;
-    };
-    const chooseGroup = (group: string) => {
-      groupInput.value = group;
-      groupMenu.hidden = true;
-      activeIndex = -1;
-      syncPermHint();
-    };
-
-    let showAll = false;
-    groupInput.addEventListener("input", () => {
-      renderGroupOptions(groupInput.value);
-      syncPermHint();
-    });
-    groupInput.addEventListener("focus", () => renderGroupOptions(showAll ? "" : groupInput.value));
-    // 点菜单外部才收起：点展开按钮/候选项都在 combo-wrap 内，不会被误关
-    const onOutsideDown = (event: MouseEvent) => {
-      if (!(event.target as HTMLElement).closest(".combo-wrap")) {
-        groupMenu.hidden = true;
-        activeIndex = -1;
-      }
-    };
-    document.addEventListener("mousedown", onOutsideDown);
-    groupToggle.addEventListener("click", () => {
-      if (groupMenu.hidden) {
-        showAll = true;
-        groupInput.focus();
-        renderGroupOptions("");
-        showAll = false;
-      } else {
-        groupMenu.hidden = true;
-      }
-    });
-    // 阻止默认：点选项时输入框不会先失焦把菜单关掉
-    groupMenu.addEventListener("mousedown", (event) => event.preventDefault());
-    groupMenu.addEventListener("click", (event) => {
-      const option = (event.target as HTMLElement).closest<HTMLElement>(".combo-option");
-      if (option?.dataset.group) chooseGroup(option.dataset.group);
-    });
-    groupInput.addEventListener("keydown", (event) => {
-      if (groupMenu.hidden) return;
-      const options = Array.from(groupMenu.querySelectorAll<HTMLElement>(".combo-option"));
-      if (!options.length) return;
-      const mark = (index: number) => {
-        options.forEach((item, i) => item.classList.toggle("active", i === index));
-        options[index]?.scrollIntoView({ block: "nearest" });
-      };
-      if (event.key === "ArrowDown") {
-        event.preventDefault();
-        activeIndex = (activeIndex + 1) % options.length;
-        mark(activeIndex);
-      } else if (event.key === "ArrowUp") {
-        event.preventDefault();
-        activeIndex = (activeIndex - 1 + options.length) % options.length;
-        mark(activeIndex);
-      } else if (event.key === "Enter" && activeIndex >= 0) {
-        event.preventDefault();
-        chooseGroup(options[activeIndex].dataset.group ?? "");
-      } else if (event.key === "Escape") {
-        event.preventDefault();
-        groupMenu.hidden = true;
-        activeIndex = -1;
-      }
+    /* -------------------------------------------------- 分组选择
+       多级树 + 搜索 + 行内新建：见 views/group-picker.ts。 */
+    groupPicker = bindGroupPicker({
+      root: mask,
+      hosts,
+      value: host.group,
+      onChange: () => syncPermHint(),
     });
 
     syncPermHint();
 
     const close = (result: "saved" | "deleted" | null) => {
-      document.removeEventListener("mousedown", onOutsideDown);
       mask.remove();
       resolve(result);
     };
@@ -341,7 +253,7 @@ export async function openHostEditor(source: Host | null): Promise<"saved" | "de
         username: q<HTMLInputElement>("he-user").value.trim(),
         auth: auth.value === "key" ? "key" : "password",
         privateKeyPath: q<HTMLInputElement>("he-key").value.trim(),
-        group: q<HTMLInputElement>("he-group").value.trim(),
+        group: groupPicker?.getValue() ?? host.group,
         tags,
         note: q<HTMLTextAreaElement>("he-note").value,
         permission: {

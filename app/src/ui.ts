@@ -66,6 +66,8 @@ const ICONS: Record<string, string> = {
   history: '<circle cx="10" cy="10" r="6.4"/><path d="M10 6.4V10l2.4 1.6"/>',
   snippets: '<path d="M5 3.4h10v13.2l-5-3.2-5 3.2z"/>',
   host: '<rect x="3.5" y="4" width="13" height="6" rx="1.4"/><rect x="3.5" y="12" width="13" height="4.4" rx="1.4"/><path d="M6.4 7h.01M6.4 14.2h.01"/>',
+  folder: '<path d="M3.4 6.4a1.6 1.6 0 0 1 1.6-1.6h3.1l1.5 1.9h5.4a1.6 1.6 0 0 1 1.6 1.6v6.1a1.6 1.6 0 0 1-1.6 1.6H5a1.6 1.6 0 0 1-1.6-1.6z"/>',
+  more: '<circle cx="5" cy="10" r="1"/><circle cx="10" cy="10" r="1"/><circle cx="15" cy="10" r="1"/>',
   plus: '<path d="M10 4.6v10.8M4.6 10h10.8"/>',
   minus: '<path d="M4.6 10h10.8"/>',
   close: '<path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/>',

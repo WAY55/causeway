@@ -1,6 +1,7 @@
 mod autostart;
 mod commands;
 mod error;
+mod groups;
 mod lock;
 mod log;
 mod mcp;
@@ -12,6 +13,7 @@ mod session;
 mod ssh;
 mod state;
 mod store;
+mod zmodem;
 
 use std::sync::Arc;
 
@@ -31,18 +33,21 @@ pub fn run() {
 
             {
                 let hosts = store::load_hosts();
+                let groups = store::load_groups();
                 let settings = store::load_settings();
                 let history = store::load_history();
                 let snippets = store::load_snippets();
                 let ui = store::load_ui();
                 log_info!(
-                    "数据目录 {}，载入 {} 台主机 / {} 条历史 / {} 条常用",
+                    "数据目录 {}，载入 {} 台主机 / {} 个分组 / {} 条历史 / {} 条常用",
                     dir.display(),
                     hosts.len(),
+                    groups.paths().len(),
                     history.len(),
                     snippets.len()
                 );
                 *state.hosts.lock().unwrap() = hosts;
+                *state.groups.lock().unwrap() = groups;
                 *state.settings.lock().unwrap() = settings;
                 *state.history.lock().unwrap() = history;
                 *state.snippets.lock().unwrap() = snippets;
@@ -101,6 +106,11 @@ pub fn run() {
             commands::duplicate_host,
             commands::unlock_host,
             commands::delete_host,
+            commands::groups_get,
+            commands::group_create,
+            commands::group_rename,
+            commands::group_delete,
+            commands::group_move,
             commands::test_connection,
             commands::test_host,
             commands::get_settings,
@@ -116,6 +126,7 @@ pub fn run() {
             commands::startup_set,
             commands::shell_open,
             commands::shell_write,
+            commands::shell_pending,
             commands::shell_resize,
             commands::shell_close,
             commands::session_list,
@@ -150,6 +161,11 @@ pub fn run() {
             commands::mcp_confirm,
             commands::permission_defaults,
             commands::app_info,
+            zmodem::zmodem_open_read,
+            zmodem::zmodem_read_chunk,
+            zmodem::zmodem_open_write,
+            zmodem::zmodem_write_chunk,
+            zmodem::zmodem_close_handle,
         ])
         .run(tauri::generate_context!())
         .expect("Causeway 启动失败");

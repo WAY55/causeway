@@ -118,18 +118,24 @@ impl Default for Permissions {
 }
 
 impl Permissions {
-    /// 三级继承解析：主机单独配置 → 分组单独配置 → 全局
+    /// 三级继承解析：主机单独配置 → 分组（由最具体一级逐级向上）→ 全局。
+    ///
+    /// 分组可以有多级（`生产/华东/Web`）。规则只配在 `生产` 上时，它名下的
+    /// 子分组也应当受约束，否则「给生产目录定了个严格等级、子分组却是放开」
+    /// 会变成一次静默的降级。所以从完整路径开始，按 `/` 逐层回溯。
     pub fn resolve(&self, group: &str, host_rule: &PermissionRule) -> PermissionLevel {
         if host_rule.mode == RuleMode::Custom {
             return host_rule.level;
         }
-        let key = group.trim();
-        if !key.is_empty() {
-            if let Some(rule) = self.groups.get(key) {
+        let key = group.trim().trim_matches('/');
+        let mut cursor = if key.is_empty() { None } else { Some(key) };
+        while let Some(current) = cursor {
+            if let Some(rule) = self.groups.get(current) {
                 if rule.mode == RuleMode::Custom {
                     return rule.level;
                 }
             }
+            cursor = current.rfind('/').map(|at| &current[..at]);
         }
         self.global
     }
@@ -367,6 +373,57 @@ mod tests {
         assert_eq!(
             p.resolve("  ", &PermissionRule::default()),
             PermissionLevel::AllowAll
+        );
+    }
+
+    #[test]
+    fn nested_group_inherits_nearest_ancestor_rule() {
+        let mut p = Permissions::default();
+        p.global = PermissionLevel::AllowAll;
+        p.groups.insert(
+            "生产".to_string(),
+            PermissionRule {
+                mode: RuleMode::Custom,
+                level: PermissionLevel::AskAll,
+            },
+        );
+        // 父级有单独配置：子分组跟着走，不能掉回全局的「无需审批」
+        assert_eq!(
+            p.resolve("生产/华东/Web", &PermissionRule::default()),
+            PermissionLevel::AskAll
+        );
+
+        // 更具体的一级优先
+        p.groups.insert(
+            "生产/华东".to_string(),
+            PermissionRule {
+                mode: RuleMode::Custom,
+                level: PermissionLevel::AskBlacklist,
+            },
+        );
+        assert_eq!(
+            p.resolve("生产/华东/Web", &PermissionRule::default()),
+            PermissionLevel::AskBlacklist
+        );
+        assert_eq!(
+            p.resolve("生产/华北", &PermissionRule::default()),
+            PermissionLevel::AskAll
+        );
+
+        // 中间一级是 inherit 时继续往上找，而不是就地停住
+        p.groups.insert("生产/华东".to_string(), PermissionRule::default());
+        assert_eq!(
+            p.resolve("生产/华东/Web", &PermissionRule::default()),
+            PermissionLevel::AskAll
+        );
+    }
+
+    #[test]
+    fn trailing_slash_in_group_is_tolerated() {
+        let p = rules();
+        assert_eq!(
+            p.resolve("/生产/", &PermissionRule::default()),
+            PermissionLevel::AskAll
         );
     }
 

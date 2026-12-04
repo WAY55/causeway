@@ -6,6 +6,7 @@ use std::time::Instant;
 use tauri::AppHandle;
 
 use crate::mcp::ServerHandle;
+use crate::groups::GroupBook;
 use crate::model::{HistoryEntry, Host, SessionInfo, Settings, Snippet, TunnelInfo};
 use crate::ssh::svc::{ShellHandle, SftpHandle, TunnelHandle};
 
@@ -22,6 +23,8 @@ pub struct LockGuard {
 pub struct AppState {
     pub app: AppHandle,
     pub hosts: Mutex<Vec<Host>>,
+    /// 分组树的顺序与空分组；主机自身只保存所属分组的路径
+    pub groups: Mutex<GroupBook>,
     pub settings: Mutex<Settings>,
     pub sessions: Mutex<Vec<SessionInfo>>,
     pub shells: Mutex<HashMap<String, ShellHandle>>,
@@ -48,6 +51,7 @@ impl AppState {
         AppState {
             app,
             hosts: Mutex::new(Vec::new()),
+            groups: Mutex::new(GroupBook::default()),
             settings: Mutex::new(Settings::default()),
             sessions: Mutex::new(Vec::new()),
             shells: Mutex::new(HashMap::new()),

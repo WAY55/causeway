@@ -1,6 +1,7 @@
 # Causeway（Tauri 版）
 
 跨平台 SSH 工作台：主机管理、终端、一次性命令、SFTP、本地端口转发，内置本地 MCP 服务供 AI 客户端调用。
+终端里远端执行 `rz` / `sz` 会弹出本地文件选择框（ZMODEM 文件传输）。
 前端为 TypeScript + xterm.js，后端为 Rust + Tauri 2，可编译到 Windows / macOS / Linux。
 
 ## 与旧实现的对应关系
@@ -34,6 +35,7 @@ app/
     layout.ts             窗格布局引擎：停靠、拖拽分隔条、布局预设
     theme.ts              四套配色主题、终端 ANSI 色板与终端能力检测
     sessions.ts           多会话与终端池（每会话一个常驻 xterm 实例）
+    zmodem.ts             终端 rz / sz：探测握手、文件框、进度与背压
     lock.ts               软件锁：锁屏遮罩、空闲计时、加锁快捷键
     workspace.ts          标签栏与内容区（浏览器式会话标签 + 工具页）
     panes/                主机 / 历史命令 / 常用命令三类窗格
@@ -45,12 +47,13 @@ app/
   src-tauri/
     src/
       lib.rs              启动、状态注入、命令注册
-      commands.rs         前端可调用的 52 个命令
+      commands.rs         前端可调用的 66 个命令
       paths.rs model.rs store.rs secret.rs log.rs error.rs state.rs
       perm.rs             权限等级 / 三级继承 / 命令黑名单（纯函数，带单测）
       lock.rs             解锁口令的加盐迭代哈希、校验与失败冷却（纯函数，带单测）
       autostart.rs        开机自启：写系统登录项（Run 键 / LaunchAgent / autostart）
       session.rs          会话状态机（connecting / open / closed）与广播
+      zmodem.rs           rz / sz 的本地文件分块读写（句柄表 + 同名去重）
       ssh/conn.rs         连接、known_hosts、认证
       ssh/svc.rs          终端、命令、SFTP、隧道
       mcp/{server,tools,protocol,confirm}.rs
@@ -104,7 +107,8 @@ app/
 libssh2 会话不可跨线程共享，因此每个能力（终端 / 命令 / SFTP / 隧道）各持独立 SSH 会话：
 
 - 终端：**每个会话**一个线程，循环「非阻塞读 → 派发 Tauri 事件 → 消费输入命令」；
-  同一主机多开就是多套线程 + 多套连接，互不影响
+  同一主机多开就是多套线程 + 多套连接，互不影响；窗口满时写不完的输入留在
+  `outbox` 里下一轮续写（`shell_pending` 暴露队列深度，ZMODEM 上传据此做背压）
 - 命令：每次调用在阻塞线程池中建连、执行、断开
 - SFTP：常驻线程 + mpsc 请求队列，同一主机的多次操作复用一条连接
 - 隧道：监听线程 + 每条入站连接独立会话，故障隔离

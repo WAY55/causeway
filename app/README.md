@@ -286,6 +286,32 @@ python tools/make-icons.py ../assets/appicon.png src-tauri/icons
 npx tauri icon ../assets/appicon.png
 ```
 
+## 跨平台构建（GitHub Actions）
+
+Windows 上**无法**产出 Linux 和 macOS 的安装包：Tauri 的打包器要调用宿主平台的原生工具
+（`dpkg-deb`、`appimagetool`、`codesign`、`hdiutil`），Linux 目标还要在链接期找到
+`webkit2gtk` / `gtk` 的开发库。所以三平台的包由 `.github/workflows/release.yml` 在
+各自的 runner 上构建：
+
+| Runner | 产物 | 要点 |
+| --- | --- | --- |
+| `windows-latest` | `*-setup.exe`（NSIS） | `x86_64-pc-windows-gnu`，MSYS2 提供 gcc 与 `libssl.a`，`OPENSSL_DIR` 指过去 |
+| `ubuntu-22.04` | `.deb`、`.AppImage` | 用 22.04 而非 latest，产物才兼容 Debian 12 / Ubuntu 22.04 的 glibc |
+| `macos-14` / `macos-15-intel` | `.dmg`（arm64 / x64） | 两个原生 runner 各编各的架构，不做交叉 |
+
+触发：推 tag（`v1.0.3`）→ 三平台并行 → 自动建 Release 并附安装包；
+手动 `workflow_dispatch` 只构建、留 artifact，不发版。tag 要和
+`src-tauri/tauri.conf.json` 的 `version` 一致。
+
+Linux / macOS 侧的 OpenSSL 走 **vendored 静态编译**（`Cargo.toml` 里
+`cfg(unix)` 的 `openssl` 依赖只为打开 `openssl-sys/vendored` 的 feature 合并），
+产物因此不依赖用户的 `libssl.so` 或 Homebrew 的 openssl —— 代价是这两个平台
+每次多编 3～5 分钟 OpenSSL。
+
+macOS 包目前只做 ad-hoc 签名（无证书）：下载后首次打开需「右键 → 打开」绕过
+Gatekeeper。要正式分发就配好 `APPLE_CERTIFICATE` / `APPLE_ID` / `APPLE_TEAM_ID`
+等 secrets，Tauri 会自动 codesign + notarize。
+
 ## 数据目录
 
 默认 `dirs::data_dir()/Causeway`，可用 `CAUSEWAY_HOME` 覆盖：

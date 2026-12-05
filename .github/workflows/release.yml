@@ -1,0 +1,236 @@
+# 三平台安装包构建：Windows(NSIS) / Linux(deb + AppImage) / macOS(dmg)。
+#
+# 为什么必须分平台跑：Tauri 的打包环节要调用宿主平台的原生工具
+# （Linux 的 dpkg-deb / appimagetool，macOS 的 codesign / hdiutil / xcrun），
+# 且 Linux 目标要在链接期找到 webkit2gtk、gtk 的开发库 —— Windows 上没法交叉产出。
+#
+# 触发方式：
+#   · 推 tag（v1.0.3）→ 三平台并行构建 → 自动创建 GitHub Release 并附上安装包
+#   · 手动 workflow_dispatch → 只构建并留 artifact，不发 Release（用来验配置）
+#
+# 前提：tag 要和 app/src-tauri/tauri.conf.json 的 version 一致，
+# 否则产物文件名里的版本号跟 Release 标签对不上。
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------- Windows
+  windows:
+    name: Windows x64 (GNU toolchain + NSIS)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      # 走 x86_64-pc-windows-gnu 而不是 msvc：libssh2 的 openssl 后端在本机就是这么
+      # 验过的（app/vendor/openssl 里的 mingw 静态库）。CI 里直接用 MSYS2 的包，
+      # 效果等价且不用再下载解包。
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-openssl
+          path-type: inherit
+
+      - name: 把 mingw64 的 gcc / openssl 放进 PATH
+        run: echo "C:/msys64/mingw64/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+          key: windows-gnu
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      # OPENSSL_DIR 覆盖 .cargo/config.toml 里给本机 dev 用的 vendor/openssl 相对路径
+      # （cargo 的 [env] 默认 force=false，外部环境变量优先）
+      - name: 构建
+        env:
+          OPENSSL_DIR: C:/msys64/mingw64
+        run: npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: causeway-windows-x64
+          if-no-files-found: error
+          retention-days: 14
+          path: app/src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/*.exe
+
+  # ---------------------------------------------------------------- Linux
+  linux:
+    name: Linux x64 (deb + AppImage)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      # 用 22.04 不用 latest：Tauri 的 webkit2gtk 依赖 + glibc 版本决定产物能在多老的
+      # 发行版上跑，24.04 编出来的包在 Debian 12 / Ubuntu 22.04 上直接起不来。
+      - name: 安装 Tauri 的系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            patchelf \
+            libdbus-1-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+          key: linux-x64
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      # 只要 deb / appimage；tauri.conf.json 的 targets=all 会连 rpm 一起要，
+      # 而 rpm 需要 rpmbuild，ubuntu 上没有。
+      - name: 构建
+        run: npx tauri build --bundles deb,appimage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: causeway-linux-x64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            app/src-tauri/target/release/bundle/deb/*.deb
+            app/src-tauri/target/release/bundle/appimage/*.AppImage
+
+  # ---------------------------------------------------------------- macOS
+  macos:
+    name: macOS ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14 # Apple Silicon
+            arch: arm64
+            target: aarch64-apple-darwin
+          # macos-15-intel 是 GitHub 目前唯一的 x86_64 镜像；若提示 runner 不存在，
+          # 换回 macos-13（老的 Intel 镜像）。不要退化成在 arm64 上交叉编译：
+          # vendored OpenSSL 交叉编 x86_64 时要额外指定 -arch，容易出半成品。
+          - runner: macos-15-intel
+            arch: x64
+            target: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: app/src-tauri -> target
+          key: macos-${{ matrix.arch }}
+
+      - name: 安装前端依赖
+        run: npm ci
+
+      # 没有签名证书也不影响构建：arm64 的链接器会自动打 ad-hoc 签名，
+      # 只是用户首次打开要「右键 → 打开」绕过 Gatekeeper（未公证）。
+      # 要正式分发就把 APPLE_CERTIFICATE / APPLE_ID / APPLE_TEAM_ID 等 secrets 配齐，
+      # Tauri 会自动做 codesign + notarize。
+      - name: 构建
+        run: npx tauri build --target ${{ matrix.target }} --bundles dmg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: causeway-macos-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 14
+          path: app/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+
+  # ---------------------------------------------------------------- Release
+  release:
+    name: 发布 Release
+    needs: [windows, linux, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出待发布文件
+        run: ls -lh dist
+
+      - name: 创建 Release 并上传
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # 重跑时 Release 可能已存在（比如上次某个平台失败后重试），
+          # 直接 upload --clobber，别让脚本撞 422。
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Causeway ${TAG#v}" \
+              --generate-notes
+          fi

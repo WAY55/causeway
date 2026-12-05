@@ -53,6 +53,20 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
 ] }
 
+# Linux / macOS：把 OpenSSL 静态编进去（vendored）。
+# 不是为了省事，而是为了产物能直接分发：
+#   · Ubuntu 各版本的 libssl 版本不一致，动态链接会在用户机器上报
+#     `libssl.so.3: cannot open shared object file`；
+#   · macOS 只有 LibreSSL，要连 openssl 就得让用户 brew install，还得处理 rpath。
+# 静态链接后 libssh2 的 curve25519 / ed25519 在任意目标机上都可用，开箱即跑。
+#
+# openssl 这个 crate 本身没在代码里用到：声明它只是为了让 cargo 做 feature 合并，
+# 把 openssl-sys 的 vendored feature 打开 —— libssh2-sys 依赖的是 openssl-sys，
+# 不经过 openssl 这个高层封装，所以只能在依赖表上让它带 feature 进来。
+# Windows 不走这条：那边用 app/vendor/openssl 里 mingw 版静态库（见 .cargo/config.toml）。
+[target.'cfg(unix)'.dependencies]
+openssl = { version = "0.10", features = ["vendored"] }
+
 [profile.release]
 # 原设置为 codegen-units = 1 + lto = true（fat LTO），会让 546 个依赖串行
 # 优化并在链接期做全程序分析，首次构建 12 分钟仍只走完一半。

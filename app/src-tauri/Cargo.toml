@@ -1,8 +1,10 @@
 [package]
 name = "causeway"
-version = "1.0.3"
+version = "1.0.4"
 description = "Causeway — SSH 工作台"
 authors = ["Causeway"]
+license = "MIT"
+repository = "https://github.com/WAY55/causeway"
 edition = "2021"
 rust-version = "1.77"
 

@@ -29,7 +29,7 @@ import { createHistoryPane } from "./panes/history-pane";
 import { createHostsPane } from "./panes/hosts-pane";
 import { createSnippetsPane } from "./panes/snippets-pane";
 import { LEVEL_NAME } from "./permissions";
-import { bindHostsRefresher, reloadGroups } from "./stores/groups";
+import { bindHostsRefresher, getGroupBook, reloadGroups } from "./stores/groups";
 import {
   flushPrefs,
   getPrefs,
@@ -63,6 +63,8 @@ import {
 } from "./ui";
 import { promptHostPassword, type CredentialInput } from "./views/credential";
 import { openHostEditor } from "./views/host-editor";
+import { openHostExport } from "./views/host-export";
+import { openHostImport } from "./views/host-import";
 import { isPaletteOpen, openPalette } from "./views/palette";
 import { Workspace } from "./workspace";
 
@@ -572,6 +574,25 @@ function toolsEntries(): MenuEntry[] {
     },
     { kind: "sep" },
     { kind: "item", label: "设置", icon: "gear", run: () => workspace.openSettings() },
+    {
+      kind: "item",
+      label: "导入主机…",
+      icon: "import",
+      run: () =>
+        void openHostImport({
+          onImported: () => {
+            void reloadHosts();
+            void reloadGroups();
+          },
+        }),
+    },
+    {
+      kind: "item",
+      label: "导出主机…",
+      icon: "export",
+      disabled: hosts.length === 0,
+      run: () => void openHostExport({ hosts, book: getGroupBook() }),
+    },
     { kind: "item", label: "键盘快捷键", run: () => showShortcuts() },
     { kind: "sep" },
     { kind: "note", text: "窗格排版、主题与历史记录保存在本机；口令只进系统密钥环" },

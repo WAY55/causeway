@@ -40,17 +40,19 @@ app/
     workspace.ts          标签栏与内容区（浏览器式会话标签 + 工具页）
     panes/                主机 / 历史命令 / 常用命令三类窗格
     stores/               历史命令与常用命令的前端数据层
-    views/                命令 / SFTP / 隧道 / 设置 / 主机编辑
+    views/                命令 / SFTP / 隧道 / 设置 / 主机编辑 / 主机导入导出
     dev-mock.ts           浏览器里 `npm run dev` 预览用的假后端（不参与打包）
   docs/
     ui-workspace.md       界面排版、主题与多会话设计说明
   src-tauri/
     src/
       lib.rs              启动、状态注入、命令注册
-      commands.rs         前端可调用的 66 个命令
+      commands.rs         前端可调用的 69 个命令
       paths.rs model.rs store.rs secret.rs log.rs error.rs state.rs
       perm.rs             权限等级 / 三级继承 / 命令黑名单（纯函数，带单测）
       lock.rs             解锁口令的加盐迭代哈希、校验与失败冷却（纯函数，带单测）
+      export.rs           主机导出：快照 JSON + 口令单向哈希（纯函数，带单测）
+      import.rs           主机导入：格式校验 / 冲突处理 / 预览（纯函数，带单测）
       autostart.rs        开机自启：写系统登录项（Run 键 / LaunchAgent / autostart）
       session.rs          会话状态机（connecting / open / closed）与广播
       zmodem.rs           rz / sz 的本地文件分块读写（句柄表 + 同名去重）
@@ -299,7 +301,7 @@ Windows 上**无法**产出 Linux 和 macOS 的安装包：Tauri 的打包器要
 | `ubuntu-22.04` | `.deb`、`.AppImage` | 用 22.04 而非 latest，产物才兼容 Debian 12 / Ubuntu 22.04 的 glibc |
 | `macos-14` / `macos-15-intel` | `.dmg`（arm64 / x64） | 两个原生 runner 各编各的架构，不做交叉 |
 
-触发：推 tag（`v1.0.3`）→ 三平台并行 → 自动建 Release 并附安装包；
+触发：推 tag（`v1.0.4`）→ 三平台并行 → 自动建 Release 并附安装包；
 手动 `workflow_dispatch` 只构建、留 artifact，不发版。tag 要和
 `src-tauri/tauri.conf.json` 的 `version` 一致。
 

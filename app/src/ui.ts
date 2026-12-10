@@ -75,6 +75,8 @@ const ICONS: Record<string, string> = {
   trash: '<path d="M4.6 6.2h10.8M8 6.2V4.6h4v1.6M6.2 6.2l.7 9h6.2l.7-9"/>',
   play: '<path d="M7.2 5.4l7 4.6-7 4.6z"/>',
   copy: '<rect x="7" y="7" width="8.4" height="8.4" rx="1.4"/><path d="M12.6 4.6H6a1.4 1.4 0 0 0-1.4 1.4v6.6"/>',
+  export: '<path d="M10 12.6V3.8M6.6 7.2L10 3.8l3.4 3.4"/><path d="M4.4 12.8v2.4h11.2v-2.4"/>',
+  import: '<path d="M10 3.8v8.4M6.6 8.8L10 12.2l3.4-3.4"/><path d="M4.4 12.8v2.4h11.2v-2.4"/>',
   gear:
     '<circle cx="10" cy="10" r="2.4"/><path d="M10 3.4v2M10 14.6v2M4.2 10h2M13.8 10h2M5.9 5.9l1.4 1.4M12.7 12.7l1.4 1.4M14.1 5.9l-1.4 1.4M7.3 12.7l-1.4 1.4"/>',
   palette:

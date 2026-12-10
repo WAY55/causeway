@@ -197,6 +197,64 @@ export interface AppInfo {
   permission: PermissionLevel;
 }
 
+/** 主机导出结果：报告里带「几台真的写入了口令哈希」 */
+export interface HostExportReport {
+  path: string;
+  count: number;
+  /** 实际写入了口令哈希的台数 */
+  withPassword: number;
+  /** 勾了「包含密码」但密钥环里读不到口令的台数（这些只写了配置） */
+  missingPassword: number;
+  includePassword: boolean;
+}
+
+/** 导入预览里的一台主机 */
+export interface ImportPreviewHost {
+  /** 在文件 hosts[] 里的下标，勾选时回传 */
+  index: number;
+  name: string;
+  host: string;
+  port: number;
+  username: string;
+  group: string;
+  tags: string[];
+  production: boolean;
+  /** 文件里带了口令哈希（不可还原，导入后要重新输入口令） */
+  hasPasswordHash: boolean;
+  /** 库里已有同名称 + 同地址 + 同用户 + 同端口的主机 */
+  duplicate: boolean;
+  /** 库里有同名主机但地址不同，导入会自动改名 */
+  nameTaken: boolean;
+}
+
+/** 无法解析的单条记录 */
+export interface ImportRejected {
+  index: number;
+  reason: string;
+}
+
+export interface ImportPreview {
+  path: string;
+  version: number;
+  generator: string;
+  exportedAt: string;
+  includePassword: boolean;
+  hostCount: number;
+  hosts: ImportPreviewHost[];
+  rejected: ImportRejected[];
+}
+
+/** 冲突处理：跳过 / 覆盖现有（保留本机口令）/ 另存副本 */
+export type ImportConflictMode = "skip" | "replace" | "copy";
+
+export interface ImportReport {
+  added: number;
+  skipped: number;
+  replaced: number;
+  /** 因重名自动改名的台数 */
+  renamed: number;
+}
+
 export interface ConfirmRequest {
   id: string;
   tool: string;
@@ -212,6 +270,17 @@ export const api = {
   /** 复制主机：后端生成新 id、副本名称和口令副本 */
   duplicateHost: (hostId: string) => invoke<Host>("duplicate_host", { hostId }),
   deleteHost: (hostId: string) => invoke<void>("delete_host", { hostId }),
+  /**
+   * 导出选中的主机到指定路径。
+   * includePassword 为 true 时，文件里的 passwordHash 是单向哈希，不可还原明文。
+   */
+  exportHosts: (path: string, hostIds: string[], includePassword: boolean) =>
+    invoke<HostExportReport>("export_hosts", { path, hostIds, includePassword }),
+  /** 只读文件：算出能导入哪些、哪些与现有主机重复 */
+  importPreview: (path: string) => invoke<ImportPreview>("import_preview", { path }),
+  /** 把预览里勾选的条目真正写入主机库 */
+  importHosts: (path: string, indexes: number[], mode: ImportConflictMode) =>
+    invoke<ImportReport>("import_hosts", { path, indexes, mode }),
 
   /** 分组树：只读快照，增删改名都由后端同时改写主机与分组级权限 */
   groupsGet: () => invoke<GroupBook>("groups_get"),

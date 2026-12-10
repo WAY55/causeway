@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 use tauri::State;
 
 use crate::autostart::AutostartState;
+use crate::export::ExportReport;
+use crate::import::{ConflictMode, ImportReport, Preview};
 use crate::groups::{self, GroupBook};
 use crate::mcp;
 use crate::mcp::tools::target_for;
@@ -180,8 +182,122 @@ pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(
     Ok(())
 }
 
-// ------------------------------------------------------------------ 分组
+// ------------------------------------------------------------------ 主机导出
 
+/// 把选中的主机写成一份 JSON 快照。
+///
+/// `host_ids` 由界面按「全部 / 分组 / 手动勾选」算好后传进来——后端不解析范围语义，
+/// 只保证「文件里的主机 = 传进来的这些 id」，避免两边各有一套分组规则、越改越不一致。
+///
+/// 包含密码时写的是**单向哈希**（见 `export.rs`）：能自证「原口令是什么」但不能还原，
+/// 导出件流出也拿不到明文，更无法用来登录。
+#[tauri::command]
+pub async fn export_hosts(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    host_ids: Vec<String>,
+    include_password: bool,
+) -> Result<ExportReport, String> {
+    // 锁屏是界面门禁：导出会把口令哈希带到数据目录之外，锁着的时候不该放行
+    if state.is_locked() {
+        return Err("软件已锁定，解锁后再导出".to_string());
+    }
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return Err("请选择导出位置".to_string());
+    }
+    let hosts = state.hosts.lock().unwrap().clone();
+    let selected = crate::export::pick_hosts(&hosts, &host_ids);
+    if selected.is_empty() {
+        return Err("没有选中任何主机".to_string());
+    }
+    // 每条口令要做 12 万轮迭代，几十上百台就是几秒——放到阻塞线程池里做，
+    // 别把界面一起卡住（同步命令在 Tauri 里跑在主线程上）。
+    blocking(move || {
+        crate::export::export_to_file(std::path::Path::new(&path), &selected, include_password)
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+// ------------------------------------------------------------------ 主机导入
+
+/// 读一遍导出件，返回预览：能导入哪些、哪些与现有主机重复、哪些条目坏了。
+///
+/// 只读文件，不动任何状态——界面据此让用户挑，再调 `import_hosts` 真正写入。
+#[tauri::command]
+pub fn import_preview(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Preview, String> {
+    if state.is_locked() {
+        return Err("软件已锁定，解锁后再导入".to_string());
+    }
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("请选择要导入的文件".to_string());
+    }
+    let existing = state.hosts.lock().unwrap().clone();
+    crate::import::preview(std::path::Path::new(path), &existing).map_err(|e| e.to_string())
+}
+
+/// 把预览里勾选的条目并入主机库。
+///
+/// 口令不会跟着文件回来：导出件里只有不可还原的哈希，导入的主机一律按「未保存口令」处理，
+/// 用户连接时重新输入即可。覆盖模式也只改配置，不动本机已存的口令。
+#[tauri::command]
+pub fn import_hosts(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    indexes: Vec<usize>,
+    mode: ConflictMode,
+) -> Result<ImportReport, String> {
+    if state.is_locked() {
+        return Err("软件已锁定，解锁后再导入".to_string());
+    }
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("请选择要导入的文件".to_string());
+    }
+    if indexes.is_empty() {
+        return Err("没有选中任何主机".to_string());
+    }
+
+    let loaded = crate::import::load(std::path::Path::new(path)).map_err(|e| e.to_string())?;
+    // 先在副本上算，成功落盘后再替换运行时状态：写盘失败时内存不该先变
+    let mut next = state.hosts.lock().unwrap().clone();
+    let report = crate::import::apply(&mut next, &loaded, &indexes, mode);
+    if report.added == 0 && report.replaced == 0 {
+        // 全是「已存在，跳过」时也别写盘，只把结果如实告诉界面
+        return Ok(report);
+    }
+    store::save_hosts(&next).map_err(|e| e.to_string())?;
+    *state.hosts.lock().unwrap() = next;
+
+    // 导入的主机可能带来新分组：补登记到 groups.json，左侧树才看得到
+    let book = {
+        let mut book = state.groups.lock().unwrap().clone();
+        if sync_groups_with_hosts(&state, &mut book) {
+            Some(book)
+        } else {
+            None
+        }
+    };
+    if let Some(book) = book {
+        commit_groups(&state, book)?;
+    }
+
+    log_info!(
+        "导入主机：新增 {}，覆盖 {}，跳过 {}，改名 {}",
+        report.added,
+        report.replaced,
+        report.skipped,
+        report.renamed
+    );
+    Ok(report)
+}
+
+// ------------------------------------------------------------------ 分组
 /// 分组树只有一份 `order`（父路径 → 子分组顺序）。增删改名的判定都在
 /// `groups.rs`，这里负责把「主机所属分组」与「分组级权限规则」一并搬过去，
 /// 三者要么一起改、要么都不动（先算好新书，再依次落盘）。

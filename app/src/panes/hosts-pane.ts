@@ -43,6 +43,8 @@ import {
   promptText,
   toast,
 } from "../ui";
+import { openHostExport } from "../views/host-export";
+import { openHostImport } from "../views/host-import";
 
 /** 每层缩进的像素数 */
 const INDENT = 13;
@@ -67,6 +69,8 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
           />
         </div>
         <button type="button" class="icon-btn" data-act="new-group" title="新建分组">${icon("folder", 14)}</button>
+        <button type="button" class="icon-btn" data-act="import" title="从导出文件导入主机…">${icon("import", 14)}</button>
+        <button type="button" class="icon-btn" data-act="export" title="导出主机…">${icon("export", 14)}</button>
         <button type="button" class="icon-btn" data-act="refresh" title="重新读取主机列表">${icon("refresh", 13)}</button>
       </div>
     </div>
@@ -282,6 +286,7 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
       <button type="button" data-cmd="new-host">${icon("plus", 13)} 在此分组新建主机</button>
       <button type="button" data-cmd="new-child">${icon("folder", 13)} 新建子分组…</button>
       <button type="button" data-cmd="rename">${icon("pencil", 13)} 重命名…</button>
+      <button type="button" data-cmd="export">${icon("export", 13)} 导出此分组…</button>
       <div class="menu-sep"></div>
       <button type="button" data-cmd="delete" class="danger">${icon("trash", 13)} 删除分组…</button>`;
     popover(anchor, menu, { width: 190 });
@@ -292,6 +297,8 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
         if (cmd === "new-host") void ctx.editHost(null, { group: path });
         else if (cmd === "new-child") void createGroup(path);
         else if (cmd === "rename") void renameGroup(path);
+        else if (cmd === "export")
+          void openHostExport({ hosts: ctx.getHosts(), book: getGroupBook(), presetGroup: path });
         else if (cmd === "delete") void deleteGroup(path);
       });
     });
@@ -465,6 +472,23 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
     void createGroup("");
   });
 
+  el.querySelector('[data-act="import"]')!.addEventListener("click", () => {
+    void openHostImport({
+      onImported: () => {
+        void ctx.reloadHosts();
+        void reloadGroups();
+      },
+    });
+  });
+
+  el.querySelector('[data-act="export"]')!.addEventListener("click", () => {
+    if (!ctx.getHosts().length) {
+      toast("还没有主机可导出");
+      return;
+    }
+    void openHostExport({ hosts: ctx.getHosts(), book: getGroupBook() });
+  });
+
   el.querySelector('[data-act="new-host"]')!.addEventListener("click", () => {
     void ctx.editHost(null);
   });
@@ -514,11 +538,18 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
         menu.className = "menu";
         menu.innerHTML = `
           <div class="menu-head">未分组</div>
-          <button type="button" data-cmd="new-host">${icon("plus", 13)} 在此分组新建主机</button>`;
-        popover(head, menu, { width: 170 });
-        menu.querySelector("[data-cmd]")?.addEventListener("click", () => {
-          closePopover();
-          void ctx.editHost(null, { group: "" });
+          <button type="button" data-cmd="new-host">${icon("plus", 13)} 在此分组新建主机</button>
+          <button type="button" data-cmd="export">${icon("export", 13)} 导出未分组主机…</button>`;
+        popover(head, menu, { width: 190 });
+        menu.querySelectorAll<HTMLElement>("[data-cmd]").forEach((button) => {
+          button.addEventListener("click", () => {
+            closePopover();
+            if (button.dataset.cmd === "export") {
+              void openHostExport({ hosts: ctx.getHosts(), book: getGroupBook(), presetGroup: "" });
+            } else {
+              void ctx.editHost(null, { group: "" });
+            }
+          });
         });
         return;
       }

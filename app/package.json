@@ -1,7 +1,8 @@
 {
   "name": "causeway",
   "private": true,
-  "version": "1.0.3",
+  "version": "1.0.4",
+  "license": "MIT",
   "type": "module",
   "description": "Causeway — 跨平台 SSH 工作台（Tauri）",
   "scripts": {

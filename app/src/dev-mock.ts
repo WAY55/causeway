@@ -412,6 +412,11 @@ export function installMockBackend(): void {
           listeners.get(event)?.delete(a.eventId as unknown as number);
           return null;
         }
+        case "plugin:dialog|save":
+          // 预览模式没有原生保存对话框，给一个假路径让导出流程能走完
+          return "C:\\Users\\预览\\causeway-hosts.json";
+        case "plugin:dialog|open":
+          return "C:\\Users\\预览\\causeway-hosts.json";
         case "ui_get":
           return state.ui;
         case "ui_save":
@@ -558,11 +563,140 @@ export function installMockBackend(): void {
           emit("hosts:changed", { action: "delete", id });
           return null;
         }
+        case "export_hosts": {
+          // 浏览器预览没有真的文件系统：按真实规则算出报告，但不落盘。
+          // 口令哈希的生成在后端，这里只报「几台会带哈希」，用于核对提示文案。
+          const ids = (a.hostIds as unknown as string[]) ?? [];
+          const includePassword = Boolean(a.includePassword);
+          const picked = state.hosts.filter((host) => ids.includes(host.id));
+          const withPassword = includePassword
+            ? picked.filter((host) => host.hasPassword).length
+            : 0;
+          return {
+            path: (a.path as unknown as string) ?? "（浏览器预览：未写入文件）",
+            count: picked.length,
+            withPassword,
+            missingPassword: 0,
+            includePassword,
+          };
+        }
         case "test_connection":
           return 42;
         case "test_host":
           // 草稿试连：不落盘，直接给个耗时
           return 42;
+        case "import_preview": {
+          // 浏览器预览没有文件系统：给一份固定的预览数据，覆盖「重复 / 同名 / 带哈希 / 坏条目」
+          const first = state.hosts[0];
+          const previewHosts = [
+            {
+              index: 0,
+              name: first ? first.name : "生产 Web",
+              host: first ? first.host : "10.20.0.11",
+              port: first ? first.port : 22,
+              username: first ? first.username : "deploy",
+              group: first ? first.group : "生产/华东/Web",
+              tags: first ? first.tags : ["nginx"],
+              production: true,
+              hasPasswordHash: true,
+              duplicate: Boolean(first),
+              nameTaken: true,
+            },
+            {
+              index: 1,
+              name: "备份跳板",
+              host: "10.9.9.9",
+              port: 2222,
+              username: "ops",
+              group: "导入/备份",
+              tags: ["backup"],
+              production: false,
+              hasPasswordHash: false,
+              duplicate: false,
+              nameTaken: false,
+            },
+            {
+              index: 2,
+              name: "监控机",
+              host: "10.8.8.8",
+              port: 22,
+              username: "monitor",
+              group: "",
+              tags: [],
+              production: false,
+              hasPasswordHash: true,
+              duplicate: false,
+              nameTaken: false,
+            },
+          ];
+          return {
+            path: (a.path as unknown as string) ?? "",
+            version: 1,
+            generator: "Causeway 1.1.0",
+            exportedAt: new Date().toISOString(),
+            includePassword: true,
+            hostCount: previewHosts.length,
+            hosts: previewHosts,
+            rejected: [{ index: 3, reason: "第 4 条：缺少地址" }],
+          };
+        }
+        case "import_hosts": {
+          const indexes = (a.indexes as unknown as number[]) ?? [];
+          const mode = (a.mode as unknown as string) ?? "skip";
+          const source = state.hosts[0];
+          let added = 0;
+          let skipped = 0;
+          let replaced = 0;
+          let renamed = 0;
+          for (const index of indexes) {
+            if (index === 0) {
+              if (mode === "skip") {
+                skipped += 1;
+                continue;
+              }
+              if (mode === "replace") {
+                replaced += 1;
+                continue;
+              }
+              // copy：另加一台，名字按真实规则加后缀
+              if (source) {
+                const name = `${source.name}（导入）`;
+                state.hosts.push({
+                  ...source,
+                  id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                  name,
+                  hasPassword: false,
+                });
+                added += 1;
+                renamed += 1;
+              }
+              continue;
+            }
+            const name = index === 1 ? "备份跳板" : "监控机";
+            const host = index === 1 ? "10.9.9.9" : "10.8.8.8";
+            state.hosts.push({
+              id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              name,
+              host,
+              port: index === 1 ? 2222 : 22,
+              username: index === 1 ? "ops" : "monitor",
+              auth: "password",
+              privateKeyPath: "",
+              group: index === 1 ? "导入/备份" : "",
+              tags: [],
+              note: "",
+              connectTimeoutMs: 15000,
+              permission: { mode: "inherit", level: "askAll" },
+              rememberCredentials: true,
+              hasPassword: false,
+              production: false,
+            });
+            added += 1;
+          }
+          save();
+          emit("hosts:changed", { action: "add", id: "" });
+          return { added, skipped, replaced, renamed };
+        }
         case "get_settings":
           return state.settings;
         case "save_settings":

@@ -11,6 +11,12 @@ MCP（Model Context Protocol）服务，供 opencode 等 AI 客户端调用。
 - 主机管理：新增/编辑/删除、分组、标签、备注、连接超时；口令存系统密钥环，**不落盘**。
   新建/编辑主机与连接前的口令弹窗都可切换口令明文，并可勾选「记住用户名和密码」——
   不勾选时口令不保存，每次连接该主机都要重新输入。
+- 主机导出：可导出全部主机、按一个或多个分组导出，或手动勾选主机；挑选时支持按主机/分组搜索
+  并随时显示已选范围。可选「包含密码」，此时写入文件的是**单向哈希**（SHA-256 加盐迭代，
+  不可解密、不可还原明文，也不能直接用于登录），界面会明确提示这一限制。
+- 主机导入：读回上面的导出件，先给出预览（哪些能导入、哪些与现有主机重复、哪些条目损坏），
+  勾选后写入主机库。重复主机可选择跳过 / 覆盖现有配置 / 另存副本；主机的口令哈希无法还原，
+  导入后连接时重新输入口令即可，界面同样会提示。
 - SSH：libssh2 走 OpenSSL 后端，密钥交换支持 curve25519 / ecdh-sha2-nistp* / dh-group14/16/18，
   主机密钥与用户密钥支持 ed25519 / ECDSA / RSA（rsa-sha2-256/512），
   会话加密支持 chacha20-poly1305、AES-GCM 与 AES-CTR。
@@ -166,6 +172,9 @@ python app/tools/run_fake_ssh.py
 ## 目录结构
 
 ```
+LICENSE                  MIT 许可证全文
+THIRD-PARTY-NOTICES.md   第三方组件与许可证清单
+licenses/                随分发需附带的许可证全文（Apache-2.0 / MPL-2.0 / BSD-3 / Zlib / Unicode）
 app/
   package.json            Vite + Tauri CLI
   build.ps1               构建脚本（自动装配工具链）
@@ -194,3 +203,10 @@ app/
 - macOS / Linux 尚未在真机构建验证；Linux 的密钥环后端需要 Secret Service。
 - SFTP 上传/下载为整体完成提示，未提供进度条。
 - macOS 分发需签名 + 公证，`.icns` 需在 macOS 侧生成。
+
+## 许可证
+
+本项目以 [MIT 许可证](LICENSE) 发布，Copyright (c) 2026 WAY55。
+第三方组件（xterm.js、libssh2、OpenSSL、Tauri、Rust/npm 依赖等）的署名与许可证见
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，需要随二进制分发附带的许可证全文收在
+[`licenses/`](licenses/)。

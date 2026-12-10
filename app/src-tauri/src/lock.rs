@@ -24,8 +24,9 @@ use crate::{log_warn, secret};
 /// 不会和 UUID 形式的主机 id 撞上。
 const ACCOUNT: &str = "app-lock";
 
-/// 迭代次数：本机实测约 60–90ms，用户不觉得卡，暴力试错的成本被抬高 5 个数量级
-const ITERATIONS: u32 = 120_000;
+/// 迭代次数：本机实测约 60–90ms，用户不觉得卡，暴力试错的成本被抬高 5 个数量级。
+/// 导出主机时写进文件的密码哈希也用它（见 `export.rs`），两处保持同一强度。
+pub const ITERATIONS: u32 = 120_000;
 const SALT_LEN: usize = 16;
 const VERSION: &str = "v1";
 

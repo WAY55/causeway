@@ -1,7 +1,9 @@
 mod autostart;
 mod commands;
 mod error;
+mod export;
 mod groups;
+mod import;
 mod lock;
 mod log;
 mod mcp;
@@ -106,6 +108,9 @@ pub fn run() {
             commands::duplicate_host,
             commands::unlock_host,
             commands::delete_host,
+            commands::export_hosts,
+            commands::import_preview,
+            commands::import_hosts,
             commands::groups_get,
             commands::group_create,
             commands::group_rename,

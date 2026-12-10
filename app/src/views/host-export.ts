@@ -1,0 +1,612 @@
+/**
+ * 主机导出弹窗。
+ *
+ * 三种挑法共用一棵树：
+ *   · 全部主机   —— 不勾选，整库导出；
+ *   · 按分组     —— 勾分组即含整棵子树（勾了上层就不再单独勾后代）；
+ *   · 手动选择   —— 逐台勾主机。
+ *
+ * 搜索同时匹配主机（名称 / 地址 / 用户名 / 分组 / 标签）与分组路径，
+ * 「按分组」下搜主机名也能把它所在的分组带出来。
+ *
+ * 密码：勾了「包含密码」也只是把**单向哈希**写进文件（后端 export.rs 生成），
+ * 这里必须把「换不回明文、不能直接登录」写在勾选项底下，而不是藏在帮助里。
+ */
+
+import { save as pickSavePath } from "@tauri-apps/plugin-dialog";
+import { api, type GroupBook, type Host } from "../api";
+import {
+  buildHostTree,
+  displayPath,
+  isWithinPath,
+  normalizePath,
+  parentPath,
+  type GroupNode,
+} from "../stores/groups";
+import { dialog, escapeHtml, errorText, icon, toast } from "../ui";
+
+type ScopeMode = "all" | "groups" | "manual";
+
+export interface HostExportOptions {
+  hosts: Host[];
+  book: GroupBook;
+  /** 从分组右键菜单进来：预选这个分组（空串表示「未分组」） */
+  presetGroup?: string;
+  /** 预留：把当前选中的主机直接带进来 */
+  presetHosts?: string[];
+}
+
+const INDENT = 14;
+/** 摘要里最多列几个分组 / 主机名，再多折叠成 +N */
+const CHIP_LIMIT = 5;
+
+function initials(name: string): string {
+  return (name.trim()[0] ?? "?").toUpperCase();
+}
+
+function nowStamp(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+function hostMatches(host: Host, kw: string): boolean {
+  if (!kw) return true;
+  return [host.name, host.host, host.username, host.group, ...host.tags]
+    .join(" ")
+    .toLowerCase()
+    .includes(kw);
+}
+
+/** 树里的全部主机，按界面顺序（未分组在前，分组内先主机后子分组） */
+function flattenHosts(node: GroupNode): Host[] {
+  const out: Host[] = [...node.hosts];
+  const walk = (item: GroupNode) => {
+    for (const child of item.children) {
+      out.push(...child.hosts);
+      walk(child);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+/** 关键词过滤：分组路径命中则整棵子树保留；否则只留命中主机与它们的祖先分组 */
+function prune(node: GroupNode, kw: string): GroupNode | null {
+  if (!kw) return node;
+  const selfHit = node.path.toLowerCase().includes(kw) || (!node.path && "未分组".includes(kw));
+  if (selfHit) return node;
+  const hosts = node.hosts.filter((host) => hostMatches(host, kw));
+  const children = node.children
+    .map((child) => prune(child, kw))
+    .filter((child): child is GroupNode => child !== null);
+  if (!hosts.length && !children.length) return null;
+  return {
+    ...node,
+    hosts,
+    children,
+    count: hosts.length + children.reduce((sum, child) => sum + child.count, 0),
+  };
+}
+
+export function openHostExport(options: HostExportOptions): Promise<void> {
+  const hosts = options.hosts;
+  const book = options.book;
+
+  let mode: ScopeMode = "all";
+  let keyword = "";
+  /** 勾过的分组路径；空串代表「未分组」这个伪分组 */
+  const selectedGroups = new Set<string>();
+  /** 手动勾的主机 id */
+  const selectedHosts = new Set<string>();
+  /** 折叠的分组（默认全展开） */
+  const collapsed = new Set<string>();
+
+  if (options.presetGroup !== undefined) {
+    mode = "groups";
+    selectedGroups.add(normalizePath(options.presetGroup));
+  }
+  if (options.presetHosts?.length) {
+    mode = "manual";
+    for (const id of options.presetHosts) selectedHosts.add(id);
+  }
+
+  const mask = document.createElement("div");
+  mask.className = "modal-mask";
+  mask.innerHTML = `
+    <div class="modal export-modal" role="dialog" aria-modal="true" aria-label="导出主机">
+      <div class="modal-head">
+        <h3>导出主机</h3>
+        <button type="button" class="icon-btn" data-close title="关闭">${icon("close", 14)}</button>
+      </div>
+
+      <div class="export-tabs" role="tablist">
+        <button type="button" data-mode="all" role="tab">全部主机</button>
+        <button type="button" data-mode="groups" role="tab">按分组</button>
+        <button type="button" data-mode="manual" role="tab">手动选择</button>
+      </div>
+
+      <div class="export-search filter" data-search-row>
+        <span class="filter-icon">${icon("search", 13)}</span>
+        <input data-filter placeholder="搜索主机 / 分组" spellcheck="false" />
+      </div>
+
+      <div class="export-toolbar" data-toolbar>
+        <span class="export-scope-label" data-scope-label></span>
+        <span class="grow"></span>
+        <button type="button" class="mini" data-act="select-all">全选可见</button>
+        <button type="button" class="mini" data-act="clear">清空</button>
+      </div>
+
+      <div class="pick-tree" data-tree></div>
+      <div class="export-summary" data-summary></div>
+
+      <label class="check-row export-password">
+        <input type="checkbox" data-password />
+        <span>
+          包含密码
+          <span class="prod-hint">只写入不可逆哈希，换不回明文（见下方说明）</span>
+        </span>
+      </label>
+      <div class="export-warning" data-warning hidden>
+        ${icon("alert", 13)}
+        <span>
+          导出文件里的密码是 <b>SHA-256 加盐迭代哈希</b>（v1），属于单向运算：
+          <b>无法解密、无法还原明文</b>，也不能直接用来登录。
+          请把导出件当作普通配置文件妥善保管。
+        </span>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" data-cancel>取消</button>
+        <button type="button" class="primary" data-export>选择位置并导出…</button>
+      </div>
+    </div>`;
+  document.body.appendChild(mask);
+
+  const treeEl = mask.querySelector<HTMLElement>("[data-tree]")!;
+  const summaryEl = mask.querySelector<HTMLElement>("[data-summary]")!;
+  const scopeLabelEl = mask.querySelector<HTMLElement>("[data-scope-label]")!;
+  const searchRow = mask.querySelector<HTMLElement>("[data-search-row]")!;
+  const toolbarEl = mask.querySelector<HTMLElement>("[data-toolbar]")!;
+  const filterEl = mask.querySelector<HTMLInputElement>("[data-filter]")!;
+  const passwordEl = mask.querySelector<HTMLInputElement>("[data-password]")!;
+  const warningEl = mask.querySelector<HTMLElement>("[data-warning]")!;
+  const exportBtn = mask.querySelector<HTMLButtonElement>("[data-export]")!;
+
+  /* -------------------------------------------------- 选择范围 */
+
+  const coveredByAncestor = (path: string): boolean => {
+    let parent = parentPath(path);
+    while (parent) {
+      if (selectedGroups.has(parent)) return true;
+      parent = parentPath(parent);
+    }
+    return false;
+  };
+
+  function scopeIds(): string[] {
+    const ordered = flattenHosts(buildHostTree(hosts, book, ""));
+    if (mode === "all") return ordered.map((host) => host.id);
+    if (mode === "groups") {
+      if (!selectedGroups.size) return [];
+      return ordered
+        .filter((host) => {
+          const group = normalizePath(host.group);
+          for (const selected of selectedGroups) {
+            if (selected === "") {
+              if (!group) return true;
+            } else if (isWithinPath(group, selected)) {
+              return true;
+            }
+          }
+          return false;
+        })
+        .map((host) => host.id);
+    }
+    return ordered.filter((host) => selectedHosts.has(host.id)).map((host) => host.id);
+  }
+
+  function toggleGroup(path: string): void {
+    if (selectedGroups.has(path)) {
+      selectedGroups.delete(path);
+      render();
+      return;
+    }
+    if (!path) {
+      // 「未分组」是伪分组，没有后代，单独记一笔即可
+      selectedGroups.add("");
+      render();
+      return;
+    }
+    // 勾上层即含整棵子树：先把后代的选择收掉，保持「已选项不会再被祖先覆盖」
+    for (const selected of [...selectedGroups]) {
+      if (selected && isWithinPath(selected, path)) selectedGroups.delete(selected);
+    }
+    selectedGroups.add(path);
+    render();
+  }
+
+  function toggleHost(id: string): void {
+    if (selectedHosts.has(id)) selectedHosts.delete(id);
+    else selectedHosts.add(id);
+    render();
+  }
+
+  function selectAllVisible(): void {
+    const root = prune(buildHostTree(hosts, book, ""), keyword.trim().toLowerCase());
+    if (!root) return;
+    if (mode === "groups") {
+      const paths: string[] = [];
+      const walk = (node: GroupNode, isRoot: boolean) => {
+        if (isRoot) {
+          if (node.hosts.length) paths.push("");
+        } else {
+          paths.push(node.path);
+        }
+        for (const child of node.children) walk(child, false);
+      };
+      walk(root, true);
+      // 先序：祖先先入集合，后代随后被 coveredByAncestor 跳过
+      for (const path of paths) {
+        if (path && coveredByAncestor(path)) continue;
+        selectedGroups.add(path);
+      }
+    } else if (mode === "manual") {
+      for (const host of flattenHosts(root)) selectedHosts.add(host.id);
+    }
+    render();
+  }
+
+  /* -------------------------------------------------- 渲染 */
+
+  function groupCheckRow(
+    path: string,
+    name: string,
+    count: number,
+    depth: number,
+    ungrouped = false,
+  ): string {
+    const covered = ungrouped ? selectedGroups.has("") : selectedGroups.has(path);
+    const inherited = ungrouped ? false : coveredByAncestor(path);
+    const expanded = !collapsed.has(path);
+    return `
+      <div class="pick-row is-group${ungrouped ? " is-ungrouped" : ""}"
+           data-grow="${escapeHtml(path)}" style="padding-left:${6 + depth * INDENT}px">
+        <input type="checkbox" data-gcheck="${escapeHtml(path)}"${covered || inherited ? " checked" : ""}
+               ${inherited ? "disabled" : ""} title="${inherited ? "已包含在上一层分组的选择里" : "勾选即导出该分组全部主机"}" />
+        <button type="button" class="pick-caret" data-gtoggle="${escapeHtml(path)}"
+                title="${expanded ? "收起" : "展开"}" aria-expanded="${expanded}">
+          ${icon(expanded ? "down" : "right", 12)}
+        </button>
+        <span class="gname">${escapeHtml(name)}</span>
+        <span class="gcount">${count}</span>
+      </div>`;
+  }
+
+  /** 手动模式的分组头：不参与勾选，只当分隔与「组里有几台」用 */
+  function groupHeadRow(path: string, name: string, count: number, depth: number): string {
+    const expanded = !collapsed.has(path);
+    return `
+      <div class="pick-row is-group is-info" style="padding-left:${6 + depth * INDENT}px">
+        <span class="pick-spacer"></span>
+        <button type="button" class="pick-caret" data-gtoggle="${escapeHtml(path)}"
+                title="${expanded ? "收起" : "展开"}" aria-expanded="${expanded}">
+          ${icon(expanded ? "down" : "right", 12)}
+        </button>
+        <span class="gname">${escapeHtml(name)}</span>
+        <span class="gcount">${count}</span>
+      </div>`;
+  }
+
+  function hostRow(host: Host, depth: number, checkable: boolean): string {
+    const tag = host.hasPassword
+      ? `<span class="pick-tag" title="已保存口令：勾选「包含密码」时写入不可逆哈希">口令</span>`
+      : "";
+    return `
+      <div class="pick-row is-host${checkable ? "" : " is-info"}"
+           data-hrow="${escapeHtml(host.id)}" style="padding-left:${6 + depth * INDENT}px">
+        ${
+          checkable
+            ? `<input type="checkbox" data-hcheck="${escapeHtml(host.id)}"${
+                selectedHosts.has(host.id) ? " checked" : ""
+              } />`
+            : `<span class="pick-spacer"></span>`
+        }
+        <span class="avatar pick-avatar">${escapeHtml(initials(host.name))}</span>
+        <span class="pick-host-main">
+          <span class="pick-host-name">${escapeHtml(host.name)}</span>
+          <span class="pick-host-addr">${escapeHtml(host.username)}@${escapeHtml(host.host)}:${host.port}</span>
+        </span>
+        ${tag}
+      </div>`;
+  }
+
+  const emptyHtml = `<div class="pane-empty">没有匹配的主机 / 分组</div>`;
+
+  function groupsHtml(
+    root: GroupNode,
+    realCount: Map<string, number>,
+    ungroupedTotal: number,
+  ): string {
+    const parts: string[] = [];
+    const walk = (node: GroupNode, depth: number, isRoot: boolean) => {
+      if (isRoot) {
+        if (node.hosts.length) {
+          // 计数给真实值：搜索把树剪小以后，「这个组一共几台」不该跟着变
+          parts.push(groupCheckRow("", "未分组", ungroupedTotal, 0, true));
+          if (!collapsed.has("")) {
+            for (const host of node.hosts) parts.push(hostRow(host, 1, false));
+          }
+        }
+        for (const child of node.children) walk(child, 0, false);
+        return;
+      }
+      parts.push(groupCheckRow(node.path, node.name, realCount.get(node.path) ?? node.count, depth));
+      if (collapsed.has(node.path)) return;
+      for (const host of node.hosts) parts.push(hostRow(host, depth + 1, false));
+      for (const child of node.children) walk(child, depth + 1, false);
+    };
+    walk(root, 0, true);
+    return parts.join("") || emptyHtml;
+  }
+
+  function manualHtml(root: GroupNode): string {
+    const parts: string[] = [];
+    if (root.hosts.length) {
+      parts.push(groupHeadRow("", "未分组", root.hosts.length, 0));
+      if (!collapsed.has("")) {
+        for (const host of root.hosts) parts.push(hostRow(host, 1, true));
+      }
+    }
+    const walk = (node: GroupNode, depth: number) => {
+      parts.push(groupHeadRow(node.path, node.name, node.count, depth));
+      if (collapsed.has(node.path)) return;
+      for (const host of node.hosts) parts.push(hostRow(host, depth + 1, true));
+      for (const child of node.children) walk(child, depth + 1);
+    };
+    for (const child of root.children) walk(child, 0);
+    return parts.join("") || emptyHtml;
+  }
+
+  function chips(items: string[], render: (item: string) => string): string {
+    const shown = items.slice(0, CHIP_LIMIT).map(
+      (item) => `<span class="export-chip" title="${escapeHtml(item)}">${render(item)}</span>`,
+    );
+    const rest = items.length - shown.length;
+    return `${shown.join("")}${rest > 0 ? `<span class="export-chip more">+${rest}</span>` : ""}`;
+  }
+
+  function scopeText(ids: string[]): string {
+    if (mode === "all") return "全部主机";
+    if (mode === "groups") {
+      if (!selectedGroups.size) return "尚未选择分组";
+      return `${selectedGroups.size} 个分组`;
+    }
+    return `${ids.length} 台主机（手动勾选）`;
+  }
+
+  function renderSummary(ids: string[]): void {
+    const detail =
+      mode === "groups" && selectedGroups.size
+        ? chips([...selectedGroups], (path) => escapeHtml(displayPath(path)))
+        : mode === "manual" && ids.length
+          ? chips(
+              hosts.filter((host) => selectedHosts.has(host.id)).map((host) => host.name),
+              (name) => escapeHtml(name),
+            )
+          : "";
+    summaryEl.innerHTML = `
+      <div class="export-summary-row">
+        <span class="export-summary-label">已选范围</span>
+        <b>${escapeHtml(scopeText(ids))}</b>
+        <span class="export-summary-count">共 <b>${ids.length}</b> 台主机</span>
+      </div>
+      ${detail ? `<div class="export-chips">${detail}</div>` : ""}`;
+  }
+
+  function render(): void {
+    const kw = keyword.trim().toLowerCase();
+    const all = buildHostTree(hosts, book, "");
+    const filtered = prune(all, kw) ?? {
+      path: "",
+      name: "",
+      depth: 0,
+      hosts: [],
+      children: [],
+      count: 0,
+    };
+    // 分组计数始终用「裁剪前」的真值，搜索只影响看得到哪些行
+    const realCount = new Map<string, number>();
+    const collect = (node: GroupNode) => {
+      realCount.set(node.path, node.count);
+      for (const child of node.children) collect(child);
+    };
+    collect(all);
+
+    const searching = Boolean(kw);
+    searchRow.hidden = mode === "all";
+    toolbarEl.hidden = mode === "all";
+
+    for (const button of mask.querySelectorAll<HTMLElement>("[data-mode]")) {
+      const on = button.dataset.mode === mode;
+      button.classList.toggle("is-on", on);
+      button.setAttribute("aria-selected", String(on));
+    }
+
+    if (mode === "all") {
+      treeEl.innerHTML = `
+        <div class="export-all">
+          <div class="export-all-num">${hosts.length}<span>台主机</span></div>
+          <div class="export-all-note">包含全部分组与未分组主机</div>
+        </div>`;
+    } else {
+      const scrollTop = treeEl.scrollTop;
+      treeEl.innerHTML =
+        mode === "groups"
+          ? groupsHtml(filtered, realCount, all.hosts.length)
+          : manualHtml(filtered);
+      treeEl.scrollTop = scrollTop;
+    }
+
+    scopeLabelEl.textContent =
+      mode === "groups" ? "勾选分组即导出整棵子树" : mode === "manual" ? "逐台勾选要导出的主机" : "";
+    if (searching && !filtered.hosts.length && !filtered.children.length) {
+      scopeLabelEl.textContent = "没有匹配项";
+    }
+
+    const ids = scopeIds();
+    renderSummary(ids);
+    exportBtn.disabled = ids.length === 0;
+    exportBtn.textContent = ids.length
+      ? `选择位置并导出 ${ids.length} 台…`
+      : "选择位置并导出…";
+  }
+
+  /* -------------------------------------------------- 导出 */
+
+  async function doExport(): Promise<void> {
+    const ids = scopeIds();
+    if (!ids.length) {
+      toast("请先选择要导出的主机", true);
+      return;
+    }
+
+    let path: string | null = null;
+    try {
+      path = await pickSavePath({
+        defaultPath: `causeway-hosts-${nowStamp()}.json`,
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+    } catch {
+      toast("当前环境无法打开文件保存对话框", true);
+      return;
+    }
+    if (!path) return;
+
+    const includePassword = passwordEl.checked;
+    exportBtn.disabled = true;
+    exportBtn.textContent = "正在导出…";
+    try {
+      const report = await api.exportHosts(path, ids, includePassword);
+      close();
+      toast(`已导出 ${report.count} 台主机`);
+      if (report.includePassword) {
+        const extra =
+          report.missingPassword > 0
+            ? `<br /><br />另有 ${report.missingPassword} 台主机勾了「包含密码」但密钥环里读不到口令，只导出了配置。`
+            : "";
+        void dialog({
+          title: "导出完成",
+          body: `
+            已写入 <code class="export-path">${escapeHtml(report.path)}</code><br /><br />
+            共 ${report.count} 台主机，其中 ${report.withPassword} 台附带口令哈希。
+            哈希为单向运算，<b>无法还原明文</b>，不能直接用于登录。${extra}`,
+          actions: [{ label: "知道了", primary: true }],
+        });
+      }
+    } catch (error) {
+      toast(errorText(error), true);
+      // 把按钮与计数恢复成可再试的状态
+      render();
+    }
+  }
+
+  /* -------------------------------------------------- 事件 */
+
+  let closed = false;
+  let resolveClosed: () => void = () => undefined;
+  const done = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
+
+  function close(): void {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("keydown", onKey, true);
+    mask.remove();
+    resolveClosed();
+  }
+
+  function onKey(event: KeyboardEvent): void {
+    if (event.key !== "Escape") return;
+    event.stopPropagation();
+    // 搜索框里有内容时，第一下 Esc 只清搜索，不把整个弹窗关掉
+    if (event.target === filterEl && filterEl.value) {
+      filterEl.value = "";
+      keyword = "";
+      render();
+      return;
+    }
+    close();
+  }
+  document.addEventListener("keydown", onKey, true);
+
+  mask.addEventListener("pointerdown", (event) => {
+    if (event.target === mask) close();
+  });
+  mask.querySelector("[data-close]")!.addEventListener("click", close);
+  mask.querySelector("[data-cancel]")!.addEventListener("click", close);
+
+  mask.querySelectorAll<HTMLElement>("[data-mode]").forEach((button) => {
+    button.addEventListener("click", () => {
+      mode = button.dataset.mode as ScopeMode;
+      render();
+    });
+  });
+
+  filterEl.addEventListener("input", () => {
+    keyword = filterEl.value;
+    render();
+  });
+
+  mask.querySelector('[data-act="select-all"]')!.addEventListener("click", selectAllVisible);
+  mask.querySelector('[data-act="clear"]')!.addEventListener("click", () => {
+    selectedGroups.clear();
+    selectedHosts.clear();
+    render();
+  });
+
+  passwordEl.addEventListener("change", () => {
+    warningEl.hidden = !passwordEl.checked;
+  });
+
+  treeEl.addEventListener("click", (event) => {
+    const target = event.target as HTMLElement;
+    if (target instanceof HTMLInputElement) return; // 交给 change 处理，别重复切换
+
+    const toggle = target.closest<HTMLElement>("[data-gtoggle]");
+    if (toggle) {
+      const path = toggle.dataset.gtoggle ?? "";
+      if (collapsed.has(path)) collapsed.delete(path);
+      else collapsed.add(path);
+      render();
+      return;
+    }
+
+    const groupRow = target.closest<HTMLElement>("[data-grow]");
+    if (groupRow && mode === "groups") {
+      toggleGroup(groupRow.dataset.grow ?? "");
+      return;
+    }
+
+    const hostRowEl = target.closest<HTMLElement>("[data-hrow]");
+    if (hostRowEl && mode === "manual") {
+      toggleHost(hostRowEl.dataset.hrow as string);
+    }
+  });
+
+  treeEl.addEventListener("change", (event) => {
+    const target = event.target as HTMLElement;
+    if (!(target instanceof HTMLInputElement)) return;
+    if (target.dataset.gcheck !== undefined) toggleGroup(target.dataset.gcheck);
+    else if (target.dataset.hcheck !== undefined) toggleHost(target.dataset.hcheck);
+  });
+
+  exportBtn.addEventListener("click", () => void doExport());
+
+  render();
+  filterEl.focus();
+
+  return done;
+}

@@ -5,7 +5,7 @@
 # 且 Linux 目标要在链接期找到 webkit2gtk、gtk 的开发库 —— Windows 上没法交叉产出。
 #
 # 触发方式：
-#   · 推 tag（v1.0.3）→ 三平台并行构建 → 自动创建 GitHub Release 并附上安装包
+#   · 推 tag（1.0.4，不带 v）→ 三平台并行构建 → 自动创建 GitHub Release 并附上安装包
 #   · 手动 workflow_dispatch → 只构建并留 artifact，不发 Release（用来验配置）
 #
 # 前提：tag 要和 app/src-tauri/tauri.conf.json 的 version 一致，
@@ -15,7 +15,9 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    # 版本 tag 不带 v（1.0.4）。历史带 v 的 tag 已于 2026-12-11 全部改名为无 v，
+    # 要重跑旧版本走 workflow_dispatch。
+    tags: ["[0-9]*"]
   workflow_dispatch:
 
 permissions:
@@ -267,7 +269,7 @@ jobs:
   release:
     name: 发布 Release
     needs: [windows, linux, macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -300,6 +302,8 @@ jobs:
           printf '待上传 %s 个文件：\n' "${#files[@]}"
           printf '  %s\n' "${files[@]}"
 
+          # tag 现在不带 v（1.0.4），${TAG#v} 对新 tag 是恒等、对遗留的 v* tag 也能切掉，
+          # 所以后面所有取版本号的地方统一走它，不用改。
           notes_file=".github/release-notes/${TAG#v}.md"
           if [ -f "$notes_file" ]; then
             echo "使用手写说明：$notes_file"

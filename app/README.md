@@ -301,7 +301,7 @@ Windows 上**无法**产出 Linux 和 macOS 的安装包：Tauri 的打包器要
 | `ubuntu-22.04` | `.deb`、`.AppImage` | 用 22.04 而非 latest，产物才兼容 Debian 12 / Ubuntu 22.04 的 glibc |
 | `macos-15` / `macos-15-intel` | `.dmg`（arm64 / x64） | 两个原生 runner 各编各的架构，不做交叉；`macos-15` 排队 15 分钟会被取消，重跑即可 |
 
-触发：推 tag（`v1.0.4`）→ 三平台并行 → 自动建 Release 并附安装包；
+触发：推 tag（`1.0.4`，不带 v）→ 三平台并行 → 自动建 Release 并附安装包；
 手动 `workflow_dispatch` 只构建、留 artifact，不发版。tag 要和
 `src-tauri/tauri.conf.json` 的 `version` 一致。
 

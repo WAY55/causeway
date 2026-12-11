@@ -3228,6 +3228,17 @@ div.field > .field-label {
   color: var(--warn);
 }
 
+/* 文件里带明文口令：这不是「提醒」而是「警告」，用危险色 */
+.import-note.is-danger {
+  background: var(--danger-soft);
+  border-left-color: var(--danger);
+  color: var(--danger);
+}
+
+.import-note.is-danger .icon {
+  color: var(--danger);
+}
+
 .import-rejected {
   margin-bottom: 10px;
   padding: 7px 10px;
@@ -3389,6 +3400,11 @@ div.field > .field-label {
 
 .export-password {
   margin: 0 0 8px;
+}
+
+/* 两项敏感信息挨在一起：口令 / 私钥路径，第二行不需要再退一份间距 */
+.export-password + .export-password {
+  margin-top: -4px;
 }
 
 .export-warning {

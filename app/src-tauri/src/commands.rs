@@ -165,11 +165,19 @@ pub fn unlock_host(
 
 #[tauri::command]
 pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(), String> {
-    {
+    let key_path = {
         let mut hosts = state.hosts.lock().unwrap();
+        // 先记下私钥路径：跟着导入落地到 keys/ 的私钥要一并清掉（用户自己的私钥不碰）
+        let key_path = hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.private_key_path.clone())
+            .unwrap_or_default();
         hosts.retain(|h| h.id != host_id);
         store::save_hosts(&hosts).map_err(|e| e.to_string())?;
-    }
+        key_path
+    };
+    crate::keys::remove_managed(&key_path);
     secret::delete(&host_id).ok();
     let state = local_state(&state);
     state.unlocked.lock().unwrap().remove(&host_id);
@@ -192,16 +200,20 @@ pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(
 /// `host_ids` 由界面按「全部 / 分组 / 手动勾选」算好后传进来——后端不解析范围语义，
 /// 只保证「文件里的主机 = 传进来的这些 id」，避免两边各有一套分组规则、越改越不一致。
 ///
-/// 包含密码时写的是**单向哈希**（见 `export.rs`）：能自证「原口令是什么」但不能还原，
-/// 导出件流出也拿不到明文，更无法用来登录。
+/// 默认什么都不带：口令（连哈希也不写）与私钥都不进文件。
+/// `include_password` 是用户显式勾选的「导出明文密码」——写进去的是**明文**，
+/// 文件流出即口令泄露，所以只在用户明确要求时才做（见 `export.rs`）。
+/// `include_private_key` 是「导出私钥」：把私钥**内容**读进文件，导入时会落成
+/// `keys/<id>.pem`，换台机器也能直接用。
 #[tauri::command]
 pub async fn export_hosts(
     state: State<'_, Arc<AppState>>,
     path: String,
     host_ids: Vec<String>,
     include_password: bool,
+    include_private_key: bool,
 ) -> Result<ExportReport, String> {
-    // 锁屏是界面门禁：导出会把口令哈希带到数据目录之外，锁着的时候不该放行
+    // 锁屏是界面门禁：导出会把口令带到数据目录之外，锁着的时候不该放行
     if state.is_locked() {
         return Err("软件已锁定，解锁后再导出".to_string());
     }
@@ -214,11 +226,16 @@ pub async fn export_hosts(
     if selected.is_empty() {
         return Err("没有选中任何主机".to_string());
     }
-    // 每条口令要做 12 万轮迭代，几十上百台就是几秒——放到阻塞线程池里做，
-    // 别把界面一起卡住（同步命令在 Tauri 里跑在主线程上）。
+    // 勾了口令/私钥就要逐台读密钥环与私钥文件，几十上百台会明显卡手——
+    // 放到阻塞线程池里做，别把界面一起卡住（同步命令在 Tauri 里跑在主线程上）。
     blocking(move || {
-        crate::export::export_to_file(std::path::Path::new(&path), &selected, include_password)
-            .map_err(|e| e.to_string())
+        crate::export::export_to_file(
+            std::path::Path::new(&path),
+            &selected,
+            include_password,
+            include_private_key,
+        )
+        .map_err(|e| e.to_string())
     })
     .await
 }
@@ -246,10 +263,12 @@ pub fn import_preview(
 
 /// 把预览里勾选的条目并入主机库。
 ///
-/// 口令不会跟着文件回来：导出件里只有不可还原的哈希，导入的主机一律按「未保存口令」处理，
-/// 用户连接时重新输入即可。覆盖模式也只改配置，不动本机已存的口令。
+/// 口令按文件里的形态处理：
+/// * v2 明文口令（用户导出时显式勾选过）→ 直接交给密钥环；主机不记住口令的只放本次内存；
+/// * v1 只有不可还原的哈希 → 一律按「未保存口令」处理，连接时重新输入；
+/// * 文件没带口令 → 覆盖模式保持本机已存的口令不动。
 #[tauri::command]
-pub fn import_hosts(
+pub async fn import_hosts(
     state: State<'_, Arc<AppState>>,
     path: String,
     indexes: Vec<usize>,
@@ -258,7 +277,7 @@ pub fn import_hosts(
     if state.is_locked() {
         return Err("软件已锁定，解锁后再导入".to_string());
     }
-    let path = path.trim();
+    let path = path.trim().to_string();
     if path.is_empty() {
         return Err("请选择要导入的文件".to_string());
     }
@@ -266,38 +285,86 @@ pub fn import_hosts(
         return Err("没有选中任何主机".to_string());
     }
 
-    let loaded = crate::import::load(std::path::Path::new(path)).map_err(|e| e.to_string())?;
-    // 先在副本上算，成功落盘后再替换运行时状态：写盘失败时内存不该先变
-    let mut next = state.hosts.lock().unwrap().clone();
-    let report = crate::import::apply(&mut next, &loaded, &indexes, mode);
-    if report.added == 0 && report.replaced == 0 {
-        // 全是「已存在，跳过」时也别写盘，只把结果如实告诉界面
-        return Ok(report);
-    }
-    store::save_hosts(&next).map_err(|e| e.to_string())?;
-    *state.hosts.lock().unwrap() = next;
-
-    // 导入的主机可能带来新分组：补登记到 groups.json，左侧树才看得到
-    let book = {
-        let mut book = state.groups.lock().unwrap().clone();
-        if sync_groups_with_hosts(&state, &mut book) {
-            Some(book)
-        } else {
-            None
+    // 文件里可能带明文口令：逐台写密钥环，几十上百台会明显卡手，
+    // 和导出一样丢到阻塞线程池里做。
+    let state = local_state(&state);
+    blocking(move || {
+        let path = std::path::Path::new(&path);
+        let loaded = crate::import::load(path).map_err(|e| e.to_string())?;
+        // 先在副本上算，成功落盘后再替换运行时状态：写盘失败时内存不该先变
+        let mut next = state.hosts.lock().unwrap().clone();
+        // 口令落点与 `save_host` 保持一致：记住口令 -> 系统密钥环；不记住 -> 本次进程内存。
+        // 导入的主机 id 是新生成的，不会撞上库里已有的密钥环条目。
+        let report = crate::import::apply(
+            &mut next,
+            &loaded,
+            &indexes,
+            mode,
+            |host, password| {
+                if host.remember_credentials {
+                    match secret::set(&host.id, password) {
+                        Ok(()) => crate::import::PasswordStore::Keyring,
+                        Err(e) => {
+                            log_warn!("导入主机 {} 时写入口令失败: {e}", host.name);
+                            crate::import::PasswordStore::Failed
+                        }
+                    }
+                } else {
+                    secret::delete(&host.id).ok();
+                    state
+                        .unlocked
+                        .lock()
+                        .unwrap()
+                        .insert(host.id.clone(), password.to_string());
+                    crate::import::PasswordStore::Memory
+                }
+            },
+            // 文件里带了私钥内容：落到数据目录的 keys/ 下，并改写主机的私钥路径
+            |host, private_key| match crate::keys::save(&host.id, private_key) {
+                Ok(path) => {
+                    host.private_key_path = path.to_string_lossy().into_owned();
+                    true
+                }
+                Err(e) => {
+                    log_warn!("导入主机 {} 时写入私钥失败: {e}", host.name);
+                    false
+                }
+            },
+        );
+        if report.added == 0 && report.replaced == 0 {
+            // 全是「已存在，跳过」时也别写盘，只把结果如实告诉界面
+            return Ok(report);
         }
-    };
-    if let Some(book) = book {
-        commit_groups(&state, book)?;
-    }
+        store::save_hosts(&next).map_err(|e| e.to_string())?;
+        *state.hosts.lock().unwrap() = next;
 
-    log_info!(
-        "导入主机：新增 {}，覆盖 {}，跳过 {}，改名 {}",
-        report.added,
-        report.replaced,
-        report.skipped,
-        report.renamed
-    );
-    Ok(report)
+        // 导入的主机可能带来新分组：补登记到 groups.json，左侧树才看得到
+        let book = {
+            let mut book = state.groups.lock().unwrap().clone();
+            if sync_groups_with_hosts(&state, &mut book) {
+                Some(book)
+            } else {
+                None
+            }
+        };
+        if let Some(book) = book {
+            commit_groups(&state, book)?;
+        }
+
+        log_info!(
+            "导入主机：新增 {}，覆盖 {}，跳过 {}，改名 {}，带口令 {}（失败 {}），带私钥 {}（失败 {}）",
+            report.added,
+            report.replaced,
+            report.skipped,
+            report.renamed,
+            report.with_password,
+            report.password_failed,
+            report.with_key,
+            report.key_failed
+        );
+        Ok(report)
+    })
+    .await
 }
 
 // ------------------------------------------------------------------ 分组

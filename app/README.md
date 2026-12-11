@@ -51,7 +51,8 @@ app/
       paths.rs model.rs store.rs secret.rs log.rs error.rs state.rs
       perm.rs             权限等级 / 三级继承 / 命令黑名单（纯函数，带单测）
       lock.rs             解锁口令的加盐迭代哈希、校验与失败冷却（纯函数，带单测）
-      export.rs           主机导出：快照 JSON + 口令单向哈希（纯函数，带单测）
+      export.rs           主机导出：快照 JSON（默认不含口令/私钥，可选明文）（纯函数，带单测）
+      keys.rs             导入带进来的私钥落盘（keys/<id>.pem，Unix 0600）
       import.rs           主机导入：格式校验 / 冲突处理 / 预览（纯函数，带单测）
       autostart.rs        开机自启：写系统登录项（Run 键 / LaunchAgent / autostart）
       session.rs          会话状态机（connecting / open / closed）与广播

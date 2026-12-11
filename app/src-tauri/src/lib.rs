@@ -4,6 +4,7 @@ mod error;
 mod export;
 mod groups;
 mod import;
+mod keys;
 mod lock;
 mod log;
 mod mcp;

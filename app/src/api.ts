@@ -219,12 +219,22 @@ export interface AppInfo {
 export interface HostExportReport {
   path: string;
   count: number;
-  /** 实际写入了口令哈希的台数 */
+  /** 实际写入了明文口令的台数（勾了「导出明文密码」且密钥环里读得到） */
   withPassword: number;
-  /** 勾了「包含密码」但密钥环里读不到口令的台数（这些只写了配置） */
+  /** 勾了「导出明文密码」但密钥环里读不到口令的台数（这些只写了配置） */
   missingPassword: number;
+  /** 真正把私钥内容写进文件的台数 */
+  withKey: number;
+  /** 主机配了私钥但读不到（文件被删 / 权限不足 / 不是文本）的台数 */
+  missingKey: number;
+  /** 文件里是否含明文口令 */
   includePassword: boolean;
+  /** 文件里是否含私钥内容 */
+  includePrivateKey: boolean;
 }
+
+/** 文件里这台主机的口令形态 */
+export type ImportPasswordMode = "none" | "plaintext" | "hash";
 
 /** 导入预览里的一台主机 */
 export interface ImportPreviewHost {
@@ -237,8 +247,13 @@ export interface ImportPreviewHost {
   group: string;
   tags: string[];
   production: boolean;
-  /** 文件里带了口令哈希（不可还原，导入后要重新输入口令） */
-  hasPasswordHash: boolean;
+  /**
+   * none 没有口令；plaintext 明文口令（导入后会写进系统密钥环）；
+   * hash 旧格式的单向哈希（不可还原，导入后要重新输入）
+   */
+  passwordMode: ImportPasswordMode;
+  /** 文件里带了私钥内容，导入后会落成 keys/<id>.pem */
+  hasPrivateKey: boolean;
   /** 库里已有同名称 + 同地址 + 同用户 + 同端口的主机 */
   duplicate: boolean;
   /** 库里有同名主机但地址不同，导入会自动改名 */
@@ -257,6 +272,8 @@ export interface ImportPreview {
   generator: string;
   exportedAt: string;
   includePassword: boolean;
+  /** 文件里是否含私钥内容 */
+  includePrivateKey: boolean;
   hostCount: number;
   hosts: ImportPreviewHost[];
   rejected: ImportRejected[];
@@ -271,6 +288,14 @@ export interface ImportReport {
   replaced: number;
   /** 因重名自动改名的台数 */
   renamed: number;
+  /** 跟着文件带进来、并且安置成功的口令条数（密钥环 + 本次内存） */
+  withPassword: number;
+  /** 文件里带了明文口令但没能安置（密钥环写入失败）的条数 */
+  passwordFailed: number;
+  /** 跟着文件带进来、并且成功落盘的私钥份数 */
+  withKey: number;
+  /** 文件里带了私钥但没能写盘（权限 / 磁盘）的份数 */
+  keyFailed: number;
 }
 
 export interface ConfirmRequest {
@@ -290,10 +315,21 @@ export const api = {
   deleteHost: (hostId: string) => invoke<void>("delete_host", { hostId }),
   /**
    * 导出选中的主机到指定路径。
-   * includePassword 为 true 时，文件里的 passwordHash 是单向哈希，不可还原明文。
+   * 默认不带任何敏感项；includePassword 为 true 时写入的是**明文口令**，
+   * includePrivateKey 为 true 时把私钥**内容**写进文件（导入侧落成 keys/<id>.pem）。
    */
-  exportHosts: (path: string, hostIds: string[], includePassword: boolean) =>
-    invoke<HostExportReport>("export_hosts", { path, hostIds, includePassword }),
+  exportHosts: (
+    path: string,
+    hostIds: string[],
+    includePassword: boolean,
+    includePrivateKey: boolean,
+  ) =>
+    invoke<HostExportReport>("export_hosts", {
+      path,
+      hostIds,
+      includePassword,
+      includePrivateKey,
+    }),
   /** 只读文件：算出能导入哪些、哪些与现有主机重复 */
   importPreview: (path: string) => invoke<ImportPreview>("import_preview", { path }),
   /** 把预览里勾选的条目真正写入主机库 */

@@ -9,8 +9,11 @@
  * 搜索同时匹配主机（名称 / 地址 / 用户名 / 分组 / 标签）与分组路径，
  * 「按分组」下搜主机名也能把它所在的分组带出来。
  *
- * 密码：勾了「包含密码」也只是把**单向哈希**写进文件（后端 export.rs 生成），
- * 这里必须把「换不回明文、不能直接登录」写在勾选项底下，而不是藏在帮助里。
+ * 敏感项：**默认一个都不导出**（口令连哈希都不带，私钥也不带）。
+ * 两个勾选各自控制一样东西，都由后端 export.rs 现读现写：
+ *   · 「导出明文密码」：口令以**明文**写进文件；
+ *   · 「导出私钥」：把私钥**内容**写进文件（导入时落成 keys/<id>.pem）。
+ * 两者都意味着「拿到文件就能登录」，必须把后果写在勾选项底下，而不是藏在帮助里。
  */
 
 import { save as pickSavePath } from "@tauri-apps/plugin-dialog";
@@ -144,17 +147,20 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
       <label class="check-row export-password">
         <input type="checkbox" data-password />
         <span>
-          包含密码
-          <span class="prod-hint">只写入不可逆哈希，换不回明文（见下方说明）</span>
+          导出明文密码
+          <span class="prod-hint">文件里是明文口令，导入后可直接登录</span>
+        </span>
+      </label>
+      <label class="check-row export-password">
+        <input type="checkbox" data-key />
+        <span>
+          导出私钥
+          <span class="prod-hint">把私钥内容写进文件，导入后即可直接连接</span>
         </span>
       </label>
       <div class="export-warning" data-warning hidden>
         ${icon("alert", 13)}
-        <span>
-          导出文件里的密码是 <b>SHA-256 加盐迭代哈希</b>（v1），属于单向运算：
-          <b>无法解密、无法还原明文</b>，也不能直接用来登录。
-          请把导出件当作普通配置文件妥善保管。
-        </span>
+        <span data-warning-text></span>
       </div>
 
       <div class="modal-actions">
@@ -171,6 +177,8 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
   const toolbarEl = mask.querySelector<HTMLElement>("[data-toolbar]")!;
   const filterEl = mask.querySelector<HTMLInputElement>("[data-filter]")!;
   const passwordEl = mask.querySelector<HTMLInputElement>("[data-password]")!;
+  const keyEl = mask.querySelector<HTMLInputElement>("[data-key]")!;
+  const warningTextEl = mask.querySelector<HTMLElement>("[data-warning-text]")!;
   const warningEl = mask.querySelector<HTMLElement>("[data-warning]")!;
   const exportBtn = mask.querySelector<HTMLButtonElement>("[data-export]")!;
 
@@ -300,9 +308,14 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
   }
 
   function hostRow(host: Host, depth: number, checkable: boolean): string {
-    const tag = host.hasPassword
-      ? `<span class="pick-tag" title="已保存口令：勾选「包含密码」时写入不可逆哈希">口令</span>`
-      : "";
+    const tags: string[] = [];
+    if (host.hasPassword) {
+      tags.push(`<span class="pick-tag" title="已保存口令：勾选「导出明文密码」时以明文写入文件">口令</span>`);
+    }
+    if (host.privateKeyPath) {
+      tags.push(`<span class="pick-tag" title="配了私钥：勾选「导出私钥」时把密钥内容写入文件">密钥</span>`);
+    }
+    const tag = tags.join("");
     return `
       <div class="pick-row is-host${checkable ? "" : " is-info"}"
            data-hrow="${escapeHtml(host.id)}" style="padding-left:${6 + depth * INDENT}px">
@@ -485,23 +498,36 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
     if (!path) return;
 
     const includePassword = passwordEl.checked;
+    const includePrivateKey = keyEl.checked;
     exportBtn.disabled = true;
     exportBtn.textContent = "正在导出…";
     try {
-      const report = await api.exportHosts(path, ids, includePassword);
+      const report = await api.exportHosts(path, ids, includePassword, includePrivateKey);
       close();
       toast(`已导出 ${report.count} 台主机`);
-      if (report.includePassword) {
-        const extra =
-          report.missingPassword > 0
-            ? `<br /><br />另有 ${report.missingPassword} 台主机勾了「包含密码」但密钥环里读不到口令，只导出了配置。`
-            : "";
+      if (report.includePassword || report.includePrivateKey) {
+        const parts: string[] = [];
+        if (report.includePassword && report.withPassword) {
+          parts.push(`${report.withPassword} 台带<b>明文口令</b>`);
+        }
+        if (report.includePrivateKey && report.withKey) {
+          parts.push(`${report.withKey} 台带<b>私钥内容</b>`);
+        }
+        const missing: string[] = [];
+        if (report.missingPassword > 0) {
+          missing.push(`${report.missingPassword} 台读不到口令`);
+        }
+        if (report.missingKey > 0) {
+          missing.push(`${report.missingKey} 台读不到私钥`);
+        }
         void dialog({
           title: "导出完成",
           body: `
             已写入 <code class="export-path">${escapeHtml(report.path)}</code><br /><br />
-            共 ${report.count} 台主机，其中 ${report.withPassword} 台附带口令哈希。
-            哈希为单向运算，<b>无法还原明文</b>，不能直接用于登录。${extra}`,
+            共 ${report.count} 台主机${parts.length ? `，其中 ${parts.join("、")}` : ""}。
+            文件被拷走就等于凭据泄露，用完请及时删除。${
+              missing.length ? `<br /><br />另有 ${missing.join("、")}，这部分只导出了配置。` : ""
+            }`,
           actions: [{ label: "知道了", primary: true }],
         });
       }
@@ -567,9 +593,22 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
     render();
   });
 
-  passwordEl.addEventListener("change", () => {
-    warningEl.hidden = !passwordEl.checked;
-  });
+  function syncWarning(): void {
+    const lines: string[] = [];
+    if (passwordEl.checked) {
+      lines.push("导出文件里的密码是 <b>明文</b>，没有任何加密");
+    }
+    if (keyEl.checked) {
+      lines.push("私钥内容也会以 <b>明文</b> 写进文件，任何拿到文件的人都能用它登录");
+    }
+    warningEl.hidden = lines.length === 0;
+    warningTextEl.innerHTML = lines.length
+      ? `${lines.join("；")}。<b>请只导出到可信位置，用完及时删除。</b>`
+      : "";
+  }
+
+  passwordEl.addEventListener("change", syncWarning);
+  keyEl.addEventListener("change", syncWarning);
 
   treeEl.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;

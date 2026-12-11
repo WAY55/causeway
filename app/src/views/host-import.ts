@@ -4,8 +4,9 @@
  * 流程刻意分成两步：先 `import_preview` 读文件、算出「哪些能导入 / 哪些已存在 / 哪些坏了」，
  * 用户勾选并决定冲突怎么处理，再 `import_hosts` 真正落盘。这样选错文件不会直接改主机库。
  *
- * 口令拿不回来：导出件里只有单向哈希，导入一律按「未保存口令」处理，界面上必须说清楚，
- * 否则用户会以为导入完就能直接连。
+ * 凭据有两种来源：v2 文件可以带**明文口令**与**私钥内容**（导出时用户显式勾选过），
+ * 口令直接写进系统密钥环、私钥落成 keys/<id>.pem，导入后即插即用；
+ * v1 旧文件只有单向哈希，无法还原，必须提示用户重新输入。
  */
 
 import { open as pickOpen } from "@tauri-apps/plugin-dialog";
@@ -81,6 +82,9 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
   let keyword = "";
   let mode: ImportConflictMode = "skip";
   const duplicates = preview.hosts.filter((host) => host.duplicate).length;
+  const plaintextCount = preview.hosts.filter((host) => host.passwordMode === "plaintext").length;
+  const hashCount = preview.hosts.filter((host) => host.passwordMode === "hash").length;
+  const keyCount = preview.hosts.filter((host) => host.hasPrivateKey).length;
 
   const mask = document.createElement("div");
   mask.className = "modal-mask";
@@ -97,9 +101,19 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
       </div>
 
       ${
-        preview.includePassword
-          ? `<div class="import-note">${icon("alert", 13)}<span>导出件里的密码是单向哈希，<b>无法还原明文</b>；导入只带回主机配置，这些主机连接时需要重新输入口令。</span></div>`
-          : ""
+        plaintextCount || keyCount
+          ? `<div class="import-note is-danger">${icon("alert", 13)}<span>${
+              plaintextCount
+                ? `文件里有 <b>${plaintextCount} 台主机的明文口令</b>，导入后直接写入系统密钥环（连接时不用再输）。`
+                : ""
+            }${
+              keyCount
+                ? `另有 <b>${keyCount} 台带私钥内容</b>，导入后会落成数据目录下的密钥文件。`
+                : ""
+            }请把这份文件当作机密保管，导入后尽快删除。</span></div>`
+          : hashCount
+            ? `<div class="import-note">${icon("alert", 13)}<span>这是旧版导出件，口令只有单向哈希、<b>无法还原明文</b>；这些主机连接时需要重新输入口令。</span></div>`
+            : ""
       }
 
       ${
@@ -154,7 +168,8 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
   const metaParts = [`共 ${preview.hostCount} 台`];
   if (preview.generator) metaParts.push(preview.generator);
   if (preview.exportedAt) metaParts.push(`导出于 ${stampText(preview.exportedAt)}`);
-  if (!preview.includePassword) metaParts.push("未包含密码");
+  metaParts.push(plaintextCount ? `含 ${plaintextCount} 条明文口令` : "未包含密码");
+  metaParts.push(keyCount ? `含 ${keyCount} 份私钥` : "未包含私钥");
   metaEl.textContent = metaParts.join(" · ");
 
   /* -------------------------------------------------- 选择与计数 */
@@ -189,7 +204,14 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
     const tags: string[] = [];
     if (host.duplicate) tags.push(`<span class="pick-tag is-warn" title="同名称、同地址、同用户、同端口">已存在</span>`);
     else if (host.nameTaken) tags.push(`<span class="pick-tag" title="库里有同名主机，导入时会自动改名">同名</span>`);
-    if (host.hasPasswordHash) tags.push(`<span class="pick-tag is-muted" title="文件里只有不可还原的口令哈希">含口令哈希</span>`);
+    if (host.passwordMode === "plaintext") {
+      tags.push(`<span class="pick-tag" title="文件里是明文口令，导入后写入系统密钥环">含口令</span>`);
+    } else if (host.passwordMode === "hash") {
+      tags.push(`<span class="pick-tag is-muted" title="旧格式：只有不可还原的口令哈希">含口令哈希</span>`);
+    }
+    if (host.hasPrivateKey) {
+      tags.push(`<span class="pick-tag" title="文件带私钥内容，导入后落成数据目录下的密钥文件">含私钥</span>`);
+    }
     if (host.production) tags.push(`<span class="pick-tag is-warn">生产</span>`);
     return `
       <div class="pick-row is-host" data-row="${host.index}" style="padding-left:${6 + INDENT}px">
@@ -269,6 +291,10 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
       if (report.replaced) extra.push(`覆盖 ${report.replaced} 台`);
       if (report.skipped) extra.push(`跳过 ${report.skipped} 台`);
       if (report.renamed) extra.push(`${report.renamed} 台因重名自动改名`);
+      if (report.withPassword) extra.push(`${report.withPassword} 台带入了口令`);
+      if (report.withKey) extra.push(`${report.withKey} 台带入了私钥`);
+      if (report.passwordFailed) extra.push(`${report.passwordFailed} 台口令写入失败，需重新输入`);
+      if (report.keyFailed) extra.push(`${report.keyFailed} 台私钥写入失败，需重新选择`);
       toast(`已导入 ${report.added} 台主机${extra.length ? `，${extra.join("，")}` : ""}`);
       options.onImported?.();
     } catch (error) {

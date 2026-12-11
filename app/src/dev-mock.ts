@@ -565,19 +565,26 @@ export function installMockBackend(): void {
         }
         case "export_hosts": {
           // 浏览器预览没有真的文件系统：按真实规则算出报告，但不落盘。
-          // 口令哈希的生成在后端，这里只报「几台会带哈希」，用于核对提示文案。
+          // 明文口令要从密钥环读，这里只报「几台会带口令」，用于核对提示文案。
           const ids = (a.hostIds as unknown as string[]) ?? [];
           const includePassword = Boolean(a.includePassword);
+          const includePrivateKey = Boolean(a.includePrivateKey);
           const picked = state.hosts.filter((host) => ids.includes(host.id));
           const withPassword = includePassword
             ? picked.filter((host) => host.hasPassword).length
+            : 0;
+          const withKey = includePrivateKey
+            ? picked.filter((host) => Boolean(host.privateKeyPath)).length
             : 0;
           return {
             path: (a.path as unknown as string) ?? "（浏览器预览：未写入文件）",
             count: picked.length,
             withPassword,
             missingPassword: 0,
+            withKey,
+            missingKey: 0,
             includePassword,
+            includePrivateKey,
           };
         }
         case "test_connection":
@@ -586,7 +593,7 @@ export function installMockBackend(): void {
           // 草稿试连：不落盘，直接给个耗时
           return 42;
         case "import_preview": {
-          // 浏览器预览没有文件系统：给一份固定的预览数据，覆盖「重复 / 同名 / 带哈希 / 坏条目」
+          // 浏览器预览没有文件系统：给一份固定的预览数据，覆盖「重复 / 同名 / 带口令 / 坏条目」
           const first = state.hosts[0];
           const previewHosts = [
             {
@@ -598,7 +605,8 @@ export function installMockBackend(): void {
               group: first ? first.group : "生产/华东/Web",
               tags: first ? first.tags : ["nginx"],
               production: true,
-              hasPasswordHash: true,
+              passwordMode: "plaintext",
+              hasPrivateKey: true,
               duplicate: Boolean(first),
               nameTaken: true,
             },
@@ -611,7 +619,8 @@ export function installMockBackend(): void {
               group: "导入/备份",
               tags: ["backup"],
               production: false,
-              hasPasswordHash: false,
+              passwordMode: "none",
+              hasPrivateKey: false,
               duplicate: false,
               nameTaken: false,
             },
@@ -624,7 +633,8 @@ export function installMockBackend(): void {
               group: "",
               tags: [],
               production: false,
-              hasPasswordHash: true,
+              passwordMode: "hash",
+              hasPrivateKey: false,
               duplicate: false,
               nameTaken: false,
             },
@@ -635,6 +645,7 @@ export function installMockBackend(): void {
             generator: "Causeway 1.1.0",
             exportedAt: new Date().toISOString(),
             includePassword: true,
+            includePrivateKey: true,
             hostCount: previewHosts.length,
             hosts: previewHosts,
             rejected: [{ index: 3, reason: "第 4 条：缺少地址" }],
@@ -695,7 +706,16 @@ export function installMockBackend(): void {
           }
           save();
           emit("hosts:changed", { action: "add", id: "" });
-          return { added, skipped, replaced, renamed };
+          return {
+            added,
+            skipped,
+            replaced,
+            renamed,
+            withPassword: 0,
+            passwordFailed: 0,
+            withKey: 0,
+            keyFailed: 0,
+          };
         }
         case "get_settings":
           return state.settings;

@@ -231,12 +231,30 @@ jobs:
       - name: 安装前端依赖
         run: npm ci
 
-      # 没有签名证书也不影响构建：arm64 的链接器会自动打 ad-hoc 签名，
-      # 只是用户首次打开要「右键 → 打开」绕过 Gatekeeper（未公证）。
-      # 要正式分发就把 APPLE_CERTIFICATE / APPLE_ID / APPLE_TEAM_ID 等 secrets 配齐，
-      # Tauri 会自动做 codesign + notarize。
+      # 没有 Developer ID 证书，但**必须**给 .app 打 ad-hoc 签名：
+      # macOS 对从网上下载的未签名 app 直接报「已损坏，无法打开」，ad-hoc 之后
+      # 至少会退化成「无法验证开发者」，用户在「隐私与安全性」里点「仍要打开」即可。
+      # 2026-12-11：之前信了「arm64 链接器会自动签名」，结果 dmg 在 Mac mini 上打不开。
+      # 以后配了真证书，把 APPLE_SIGNING_IDENTITY 换成证书 CN 即可（再补公证那几项）。
       - name: 构建
+        env:
+          APPLE_SIGNING_IDENTITY: "-"
         run: npx tauri build --target ${{ matrix.target }} --bundles dmg
+
+      # 校验真正要发出去的那个 dmg：挂载后检查 app 的签名是否合法。
+      # 只信代码，不信注释 —— 签名一旦失效，这一步会红。
+      - name: 校验 dmg 里的 app 签名
+        run: |
+          dmg=$(ls src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg)
+          echo "dmg: $dmg"
+          mnt=$(mktemp -d)
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mnt" >/dev/null
+          # shellcheck disable=SC2046
+          set -- "$mnt"/*.app
+          test -d "$1" || { echo "::error::dmg 里没有 .app"; ls -la "$mnt"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$1"
+          codesign -dv --verbose=2 "$1" 2>&1 | sed -n '1,15p'
+          hdiutil detach "$mnt" >/dev/null
 
       - uses: actions/upload-artifact@v4
         with:
@@ -253,22 +271,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # 先 checkout：Release 说明放在 .github/release-notes/<tag>.md，
+      # 不 checkout 就读不到（顺带也让 gh 有 .git 可用）。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
       - name: 列出待发布文件
-        run: ls -lh dist
+        run: ls -lhR dist
 
-      - name: 创建 Release 并上传
+      - name: 创建或更新 Release 并上传
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          # 这个 job 没 checkout，gh 找不到 .git 会直接报 "not a git repository"，
-          # 所以每条命令都显式带 -R。另外 Linux 的 deb/AppImage 在 artifact 里保留了
-          # 子目录（deb/、appimage/），不能只写 dist/*。
+          # Linux 的 deb / AppImage 在 artifact 里保留了子目录（deb/、appimage/），
+          # 不能只写 dist/*
           shopt -s globstar nullglob
           files=(dist/**/*.exe dist/**/*.dmg dist/**/*.deb dist/**/*.AppImage)
           if [ ${#files[@]} -eq 0 ]; then
@@ -276,12 +299,25 @@ jobs:
           fi
           printf '待上传 %s 个文件：\n' "${#files[@]}"
           printf '  %s\n' "${files[@]}"
-          # 重跑时 Release 可能已存在（比如上次某个平台失败后重试），
-          # 直接 upload --clobber，别让脚本撞 422。
+
+          notes_file=".github/release-notes/${TAG#v}.md"
+          if [ -f "$notes_file" ]; then
+            echo "使用手写说明：$notes_file"
+            notes_args=(--notes-file "$notes_file")
+          else
+            echo "没有 $notes_file，退回自动生成的 release notes"
+            notes_args=(--generate-notes)
+          fi
+
+          # 重跑时 Release 可能已存在（修 bug 后重发同一个版本就是这种情况）：
+          # 产物 --clobber 覆盖，说明也一并刷新，别让旧说明挂在上面。
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "${files[@]}" --clobber
+            if [ -f "$notes_file" ]; then
+              gh release edit "$TAG" -R "$GITHUB_REPOSITORY" \
+                --title "Causeway ${TAG#v}" --notes-file "$notes_file"
+            fi
           else
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" "${files[@]}" \
-              --title "Causeway ${TAG#v}" \
-              --generate-notes
+              --title "Causeway ${TAG#v}" "${notes_args[@]}"
           fi

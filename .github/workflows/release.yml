@@ -109,7 +109,16 @@ jobs:
           printf 'int main(void){return 0;}\n' > probe.c
           gcc probe.c -o probe.exe && echo "toolchain link ok"
           rm -f probe.c probe.exe
-          npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
+          # MSYS2 的 ld 在 Windows 上做“上千个目标文件 + 静态 libcrypto”这种大链接时
+          # 会栈溢出式崩掉，只留下 `collect2: error: ld returned 8 exit status`。
+          # 官方推荐的绕法：让它把大部分状态放磁盘而不是一直攥在内存里。
+          export RUSTFLAGS="-C link-arg=-Wl,--no-keep-memory -C link-arg=-Wl,--reduce-memory-overheads"
+          npx tauri build --target x86_64-pc-windows-gnu --bundles nsis || {
+            echo "=== 构建失败，收集链接器现场 ==="
+            ls -la ld.exe.stackdump 2>/dev/null && tail -40 ld.exe.stackdump
+            df -h . || true
+            exit 1
+          }
 
       - uses: actions/upload-artifact@v4
         with:

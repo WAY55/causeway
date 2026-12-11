@@ -44,8 +44,9 @@ jobs:
       - uses: actions/checkout@v4
 
       # 走 x86_64-pc-windows-gnu 而不是 msvc：libssh2 的 openssl 后端在本机就是这么
-      # 验过的（app/vendor/openssl 里的 mingw 静态库）。CI 里直接用 MSYS2 的包，
-      # 效果等价且不用再下载解包。
+      # 验过的。MSYS2 只负责提供 gcc；**OpenSSL 用仓库自己的脚本准备**（见下一步），
+      # 不再吃 pacman 里的发行版包 —— 版本与本机 vendor/openssl 保持一致，
+      # 免得“本机能链、CI 链不过”这种对不上的账。
       - uses: msys2/setup-msys2@v2
         id: msys2
         with:
@@ -53,26 +54,19 @@ jobs:
           update: false
           install: >-
             mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-openssl
           path-type: inherit
 
-      # pacman 里的 openssl 已经是 4.x，静态链接（OPENSSL_STATIC=1）时 ld 只回一个
-      # `collect2: error: ld returned 8 exit status`，看不出原因（2026-12-11）。
-      # 退回仓库脚本 pins 的 3.6.5-1：和本机 app/vendor/openssl 完全同一份静态库，
-      # 本机一直能链过。等哪天验证过 4.x 再放开。
-      - name: 固定 OpenSSL 3.6.5 静态库
-        shell: msys2 {0}
-        run: |
-          ver=3.6.5-1
-          pkg="mingw-w64-x86_64-openssl-$ver-any.pkg.tar.zst"
-          curl -fsSL -m 120 -o "/tmp/$pkg" "https://mirror.msys2.org/mingw/mingw64/$pkg"
-          pacman --noconfirm -U "/tmp/$pkg"
-          grep -m1 OPENSSL_VERSION_TEXT /mingw64/include/openssl/opensslv.h
+      # 2026-12-11：pacman 里的 openssl 已经 4.1，静态链接（OPENSSL_STATIC=1）时
+      # ld 只回一句 `collect2: error: ld returned 8 exit status`，没有任何可读原因；
+      # 退回脚本 pins 的 3.6.5-1（和本机 app/vendor/openssl 逐字节同一份）。
+      # 产物落到 app/vendor/openssl，正好被 .cargo/config.toml 的相对 OPENSSL_DIR 指到。
+      - name: 准备 OpenSSL 3.6.5 静态库
+        shell: pwsh
+        run: ./scripts/fetch-openssl.ps1 -Mirror https://mirror.msys2.org/mingw/mingw64
 
       # **不要假定装在 C:\msys64**：setup-msys2 可能把 MSYS2 释放到 runner 的临时目录，
-      # 而镜像自带的 C:\msys64 里也有 gcc —— 于是 gcc 找得到、openssl 头文件却在另一处，
-      # openssl-sys 报 `openssl/opensslv.h: No such file or directory`（2026-12-11 就栽在这）。
-      # 路径一律从 action 的 output 里取，取不到就直接失败，别让它带着错的 -I 往下编。
+      # 而镜像自带的 C:\msys64 里也有 gcc —— 于是 gcc 找得到、头文件却在另一处
+      # （第一次失败就是这么来的）。路径一律从 action 的 output 里取。
       - name: 定位 MSYS2 的 mingw64
         run: |
           root="${{ steps.msys2.outputs.msys2-location }}"
@@ -80,11 +74,6 @@ jobs:
           echo "MSYS2_ROOT=$root" >> "$GITHUB_ENV"
           echo "$root/mingw64/bin" >> "$GITHUB_PATH"
           test -x "$root/mingw64/bin/gcc.exe" || { echo "::error::找不到 $root/mingw64/bin/gcc.exe"; exit 1; }
-          test -f "$root/mingw64/include/openssl/opensslv.h" || {
-            echo "::error::找不到 openssl 头文件（$root/mingw64/include）"
-            ls "$root/mingw64/include" | head -20
-            exit 1
-          }
 
       - uses: actions/setup-node@v4
         with:
@@ -96,26 +85,26 @@ jobs:
         with:
           targets: x86_64-pc-windows-gnu
 
+      # key 换过一次：旧缓存里的 openssl-sys 是对着另一套 OpenSSL 编的，
+      # cargo 不会因为“库文件变了但 OPENSSL_DIR 没变”重建它，必须换 key 让 target 重来。
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri -> target
-          key: windows-gnu
+          key: windows-gnu-vendor365
 
       - name: 安装前端依赖
         run: npm ci
 
-      # OPENSSL_DIR 覆盖 .cargo/config.toml 里给本机 dev 用的 vendor/openssl 相对路径
-      # （cargo 的 [env] 默认 force=false，外部环境变量优先）。
-      # 同时把 MSYS2 的 mingw64/bin 前置到 PATH：镜像自带的另一个 gcc 不能被选中，
-      # 否则头文件与库来自两套工具链，链出来的 exe 依赖对不上。
+      # 把 MSYS2 的 mingw64/bin 前置到 PATH：镜像自带的另一个 gcc 不能被选中。
+      # OPENSSL_DIR 不覆盖，走 .cargo/config.toml 里指向 vendor/openssl 的相对路径。
       - name: 构建
         run: |
           export PATH="$MSYS2_ROOT/mingw64/bin:$PATH"
-          export OPENSSL_DIR="$MSYS2_ROOT/mingw64"
-          echo "OPENSSL_DIR=$OPENSSL_DIR"
           which gcc && gcc --version | head -1
-          ls "$OPENSSL_DIR/include/openssl/opensslv.h"
-          grep -m1 OPENSSL_VERSION_TEXT "$OPENSSL_DIR/include/openssl/opensslv.h"
+          for f in lib/libcrypto.a lib/libssl.a include/openssl/opensslv.h; do
+            test -f "vendor/openssl/$f" || { echo "::error::vendor/openssl 缺 $f"; ls -R vendor/openssl | head -20; exit 1; }
+          done
+          grep -m1 OPENSSL_VERSION_TEXT vendor/openssl/include/openssl/opensslv.h
           # 先证一下这套 gcc/ld 能链出最简 exe：链不了就在这里失败，别等大链接排在后面
           printf 'int main(void){return 0;}\n' > probe.c
           gcc probe.c -o probe.exe && echo "toolchain link ok"

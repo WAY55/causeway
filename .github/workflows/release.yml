@@ -47,6 +47,7 @@ jobs:
       # 验过的（app/vendor/openssl 里的 mingw 静态库）。CI 里直接用 MSYS2 的包，
       # 效果等价且不用再下载解包。
       - uses: msys2/setup-msys2@v2
+        id: msys2
         with:
           msystem: MINGW64
           update: false
@@ -55,8 +56,22 @@ jobs:
             mingw-w64-x86_64-openssl
           path-type: inherit
 
-      - name: 把 mingw64 的 gcc / openssl 放进 PATH
-        run: echo "C:/msys64/mingw64/bin" >> "$GITHUB_PATH"
+      # **不要假定装在 C:\msys64**：setup-msys2 可能把 MSYS2 释放到 runner 的临时目录，
+      # 而镜像自带的 C:\msys64 里也有 gcc —— 于是 gcc 找得到、openssl 头文件却在另一处，
+      # openssl-sys 报 `openssl/opensslv.h: No such file or directory`（2026-12-11 就栽在这）。
+      # 路径一律从 action 的 output 里取，取不到就直接失败，别让它带着错的 -I 往下编。
+      - name: 定位 MSYS2 的 mingw64
+        run: |
+          root="${{ steps.msys2.outputs.msys2-location }}"
+          root="${root//\\//}"
+          echo "MSYS2_ROOT=$root" >> "$GITHUB_ENV"
+          echo "$root/mingw64/bin" >> "$GITHUB_PATH"
+          test -x "$root/mingw64/bin/gcc.exe" || { echo "::error::找不到 $root/mingw64/bin/gcc.exe"; exit 1; }
+          test -f "$root/mingw64/include/openssl/opensslv.h" || {
+            echo "::error::找不到 openssl 头文件（$root/mingw64/include）"
+            ls "$root/mingw64/include" | head -20
+            exit 1
+          }
 
       - uses: actions/setup-node@v4
         with:
@@ -77,11 +92,17 @@ jobs:
         run: npm ci
 
       # OPENSSL_DIR 覆盖 .cargo/config.toml 里给本机 dev 用的 vendor/openssl 相对路径
-      # （cargo 的 [env] 默认 force=false，外部环境变量优先）
+      # （cargo 的 [env] 默认 force=false，外部环境变量优先）。
+      # 同时把 MSYS2 的 mingw64/bin 前置到 PATH：镜像自带的另一个 gcc 不能被选中，
+      # 否则头文件与库来自两套工具链，链出来的 exe 依赖对不上。
       - name: 构建
-        env:
-          OPENSSL_DIR: C:/msys64/mingw64
-        run: npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
+        run: |
+          export PATH="$MSYS2_ROOT/mingw64/bin:$PATH"
+          export OPENSSL_DIR="$MSYS2_ROOT/mingw64"
+          echo "OPENSSL_DIR=$OPENSSL_DIR"
+          which gcc && gcc --version | head -1
+          ls "$OPENSSL_DIR/include/openssl/opensslv.h"
+          npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
 
       - uses: actions/upload-artifact@v4
         with:
@@ -154,7 +175,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14 # Apple Silicon
+          # 2026-12-11：macos-14 已排队即被取消（runner_name 为空，0 个步骤），
+          # 换成当前的 Apple Silicon 镜像 macos-15。
+          - runner: macos-15 # Apple Silicon
             arch: arm64
             target: aarch64-apple-darwin
           # macos-15-intel 是 GitHub 目前唯一的 x86_64 镜像；若提示 runner 不存在，

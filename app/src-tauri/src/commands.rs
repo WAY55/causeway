@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::State;
+use tauri::{Emitter, State};
 
 use crate::autostart::AutostartState;
 use crate::export::ExportReport;
@@ -1333,6 +1333,17 @@ const HISTORY_LIMIT: usize = 500;
 #[tauri::command]
 pub fn history_list(state: State<'_, Arc<AppState>>) -> Vec<HistoryEntry> {
     state.history.lock().unwrap().clone()
+}
+
+/// 历史变更广播。
+///
+/// 只给「没有前端 invoke 回包」的写入方用：MCP 工具执行命令时是后端自己写历史，
+/// 前端拿不到那条调用的返回值，只能靠这个事件拿到新快照；
+/// 否则历史窗格要等到下一次终端命令的回包才会刷新。
+/// 界面自己发起的写入（`history_push` / `history_remove` / `history_clear`）
+/// 已经用返回值更新了本地镜像，不必再广播，省一次全量快照的 IPC。
+pub fn broadcast_history(state: &AppState, snapshot: &[HistoryEntry]) {
+    let _ = state.app.emit("history:changed", snapshot);
 }
 
 /// 追加历史的最小单元，界面命令与 MCP 执行共用。

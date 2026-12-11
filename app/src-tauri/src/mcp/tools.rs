@@ -488,7 +488,7 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 .find(|h| h.id == host_id)
                 .map(|h| h.name.clone())
                 .unwrap_or_default();
-            if let Err(e) = crate::commands::record_history(
+            match crate::commands::record_history(
                 state.as_ref(),
                 &command,
                 &host_id,
@@ -496,7 +496,9 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 "mcp",
                 exit_code,
             ) {
-                log_warn!("记录 MCP 命令历史失败: {e}");
+                // 这条命令不是界面发起的，历史窗格只能靠广播拿到新快照
+                Ok(snapshot) => crate::commands::broadcast_history(state.as_ref(), &snapshot),
+                Err(e) => log_warn!("记录 MCP 命令历史失败: {e}"),
             }
             let mut payload = json!(executed?);
             attach_production_note(state, &host_id, &mut payload);

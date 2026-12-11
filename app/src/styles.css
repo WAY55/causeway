@@ -1842,6 +1842,17 @@ body.pane-dragging * {
   padding: 0 8px 8px;
 }
 
+/* 工具行横排（历史命令）：过滤框吃满剩余宽度，右侧留给视图切换 */
+.pane-tools.is-row {
+  flex-direction: row;
+  align-items: center;
+}
+
+.pane-tools.is-row .filter {
+  flex: 1;
+  min-width: 0;
+}
+
 .pane-list {
   flex: 1;
   min-height: 0;
@@ -2200,7 +2211,7 @@ body.pane-dragging * {
   min-width: 0;
 }
 
-/* 命令文本宁可折行也不硬切：窄窗格里被省略号吃掉一半内容反而没法用 */
+/* 命令文本：卡片视图折行显示（2 行，卡片里放到 3 行）；行视图在 4.1 改成单行省略 */
 .cmd-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -2337,6 +2348,136 @@ body.pane-dragging * {
 
 .dock-bottom .cmd-row {
   align-items: center;
+}
+
+/* ---------------------------------------------------- 4.1 历史命令：行视图 / 卡片视图 */
+
+/* 行视图：单行、最紧凑，只留「来源标签 + 命令本身」。
+   主机 / 时间 / 退出码这些一行放不下、又不影响扫读的信息交给卡片视图；
+   需要看全文就悬浮（.cmd-tip），需要看元信息就切卡片。 */
+.pane-list:not(.is-cards) .cmd-row {
+  position: relative;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+}
+
+/* 用不透明底色：行尾按钮要浮在上面，半透明底会透出下面的命令文字 */
+.pane-list:not(.is-cards) .cmd-row:hover {
+  background: var(--panel-2);
+}
+
+/* meta 只留来源标签，靠 display:contents 把它提到命令前面，排成同一行 */
+.pane-list:not(.is-cards) .cmd-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pane-list:not(.is-cards) .cmd-meta {
+  display: contents;
+}
+
+.pane-list:not(.is-cards) .cmd-meta > :not(.tag) {
+  display: none;
+}
+
+.pane-list:not(.is-cards) .cmd-meta .tag {
+  order: -1;
+  flex: none;
+  min-width: 42px;
+  justify-content: center;
+}
+
+/* 单行省略：行视图不折行，长命令交给悬浮气泡 */
+.pane-list:not(.is-cards) .cmd-text {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  line-height: 1.6;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
+}
+
+/* 行尾按钮浮起来，不占命令宽度；同色底把下面的文字盖干净 */
+.pane-list:not(.is-cards) .row-actions {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding-left: 10px;
+  background: var(--panel-2);
+}
+
+/* 卡片视图与行视图共用一份 DOM，只换容器排布与行的外壳。
+   放在 .dock-bottom 规则之后：两处都是「容器 grid」，这里要盖掉 300px 的列宽。 */
+.pane-list.is-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 6px;
+  align-content: start;
+}
+
+.pane-list.is-cards .cmd-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  padding: 8px 9px;
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.pane-list.is-cards .cmd-row:hover {
+  border-color: var(--border-strong);
+  background: var(--panel-3);
+}
+
+.pane-list.is-cards .cmd-main {
+  flex: none;
+  width: 100%;
+}
+
+/* 卡片有高度余量，多给一行命令；再长就交给悬浮气泡 */
+.pane-list.is-cards .cmd-text {
+  -webkit-line-clamp: 3;
+}
+
+/* 卡片里按钮常驻在右下角：卡片本身已经够大，藏起来反而要摸索 */
+.pane-list.is-cards .row-actions {
+  align-self: flex-end;
+  opacity: 1;
+}
+
+.pane-list.is-cards .group,
+.pane-list.is-cards .pane-empty {
+  grid-column: 1 / -1;
+}
+
+/* 悬浮显示完整命令的气泡。固定定位挂在 body 上，避免被 .pane-list 的滚动容器裁掉；
+   层级在弹层（80）之上、toast（90）之下。 */
+.cmd-tip {
+  position: fixed;
+  z-index: 85;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--text);
+  box-shadow: var(--shadow-sm);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.cmd-tip[hidden] {
+  display: none;
 }
 
 /* ---------------------------------------------------- 5. 菜单与弹层 */
@@ -4623,7 +4764,8 @@ body.is-locked .app {
   flex: none;
 }
 
-.files-bottom-row .seg {
+/* 分段控件（视图切换）：文件窗格与历史窗格共用 */
+.seg {
   display: inline-flex;
   flex: none;
   overflow: hidden;
@@ -4632,7 +4774,7 @@ body.is-locked .app {
   background: var(--panel-2);
 }
 
-.files-bottom-row .seg button {
+.seg button {
   height: 22px;
   padding: 0 6px;
   border: 0;
@@ -4641,7 +4783,7 @@ body.is-locked .app {
   color: var(--text-3);
 }
 
-.files-bottom-row .seg button.is-active {
+.seg button.is-active {
   background: var(--accent-soft);
   color: var(--accent);
 }

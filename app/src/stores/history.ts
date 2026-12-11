@@ -27,6 +27,12 @@ export async function loadHistory(): Promise<void> {
   emit();
 }
 
+/** 直接用后端推来的快照覆盖本地镜像（MCP 执行命令时界面靠这条更新） */
+export function applyHistory(next: HistoryEntry[]): void {
+  entries = next;
+  emit();
+}
+
 export interface HistoryDraft {
   command: string;
   hostId?: string;

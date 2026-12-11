@@ -23,6 +23,8 @@ export const PANE_KEYS: PaneKey[] = ["hosts", "history", "snippets", "files"];
 
 /** 文件窗格的呈现方式：详细信息列表 / 图标磁贴 */
 export type FilesView = "list" | "grid";
+/** 历史命令窗格的呈现方式：行列表 / 卡片块 */
+export type HistoryView = "list" | "card";
 export const AREAS: Area[] = ["left", "right", "bottom"];
 
 export const DOCK_LIMITS: Record<Area, { min: number; max: number; def: number }> = {
@@ -83,6 +85,8 @@ export interface UiPrefs {
   filesView: FilesView;
   /** 文件窗格是否显示以 `.` 开头的条目 */
   filesShowHidden: boolean;
+  /** 历史命令窗格的呈现方式 */
+  historyView: HistoryView;
 }
 
 export const LAYOUT_PRESETS: Array<{
@@ -157,6 +161,8 @@ export function defaultPrefs(): UiPrefs {
     downloadDir: "",
     filesView: "list",
     filesShowHidden: true,
+    // 默认跟底部停靠区的紧凑行一致；卡片块更适合侧栏或浮动窗格
+    historyView: "list",
   };
 }
 
@@ -223,6 +229,11 @@ export function normalizePrefs(raw: unknown): UiPrefs {
   }
   if (typeof source.filesShowHidden === "boolean") {
     base.filesShowHidden = source.filesShowHidden;
+  }
+
+  // 历史窗格同理：未知取值回落列表视图，不做版本迁移
+  if (source.historyView === "list" || source.historyView === "card") {
+    base.historyView = source.historyView;
   }
 
   // 主机分组折叠状态：只认字符串路径，顺手去重（旧路径找不到分组时自然被忽略）。

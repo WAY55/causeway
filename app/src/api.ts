@@ -528,6 +528,11 @@ export function onHostsChanged(
   );
 }
 
+/** 历史命令被后端改动（MCP 工具执行命令、或多窗口同时写入）后推送的完整快照 */
+export function onHistoryChanged(handler: (entries: HistoryEntry[]) => void): Promise<UnlistenFn> {
+  return listen<HistoryEntry[]>("history:changed", (event) => handler(event.payload));
+}
+
 export function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]);

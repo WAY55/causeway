@@ -9,7 +9,7 @@
  *   main      —— 把上面几层接起来，处理全局快捷键、主题、MCP 确认弹窗
  */
 
-import { api, onHostsChanged, onMcpConfirm, type ConfirmRequest, type Host } from "./api";
+import { api, onHistoryChanged, onHostsChanged, onMcpConfirm, type ConfirmRequest, type Host } from "./api";
 import { emitBus, onBus } from "./bus";
 import type { AppContext } from "./context";
 import { installDesktopBehaviors } from "./desktop";
@@ -48,7 +48,7 @@ import {
   applyPreset,
 } from "./prefs";
 import { Sessions } from "./sessions";
-import { loadHistory } from "./stores/history";
+import { loadHistory, applyHistory } from "./stores/history";
 import { loadSnippets } from "./stores/snippets";
 import { applyTheme, themeMeta, THEMES, watchSystemTheme, type ThemeChoice } from "./theme";
 import {
@@ -1080,6 +1080,14 @@ async function boot(): Promise<void> {
     });
   } catch {
     /* 事件桥不可用时静默降级：用户仍可用列表上的刷新按钮手动同步 */
+  }
+
+  // MCP 工具执行命令时后端自己写历史（界面拿不到那条 invoke 的回包），
+  // 靠这条广播把快照推过来，否则历史窗格要等下一次终端命令才刷新
+  try {
+    await onHistoryChanged(applyHistory);
+  } catch {
+    /* 事件桥不可用时静默降级：下一次终端命令回包仍会带全量快照 */
   }
 }
 

@@ -54,6 +54,7 @@ jobs:
           update: false
           install: >-
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-lld
           path-type: inherit
 
       # 2026-12-11：pacman 里的 openssl 已经 4.1，静态链接（OPENSSL_STATIC=1）时
@@ -108,11 +109,12 @@ jobs:
           # 先证一下这套 gcc/ld 能链出最简 exe：链不了就在这里失败，别等大链接排在后面
           printf 'int main(void){return 0;}\n' > probe.c
           gcc probe.c -o probe.exe && echo "toolchain link ok"
-          rm -f probe.c probe.exe
-          # MSYS2 的 ld 在 Windows 上做“上千个目标文件 + 静态 libcrypto”这种大链接时
-          # 会栈溢出式崩掉，只留下 `collect2: error: ld returned 8 exit status`。
-          # 官方推荐的绕法：让它把大部分状态放磁盘而不是一直攥在内存里。
-          export RUSTFLAGS="-C link-arg=-Wl,--no-keep-memory -C link-arg=-Wl,--reduce-memory-overheads"
+          gcc -fuse-ld=lld probe.c -o probe-lld.exe && echo "lld link ok"
+          rm -f probe.c probe.exe probe-lld.exe
+          # 大链接（1476 个目标文件 + 静态 libcrypto）用 MSYS2 的 GNU ld 会静默退出 8，
+          # --no-keep-memory / --reduce-memory-overheads 都救不回来（2026-12-11 试过）。
+          # 换 lld：仍由 gcc 驱动（CRT 与系统库照旧），只把真正的链接交给 lld。
+          export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
           npx tauri build --target x86_64-pc-windows-gnu --bundles nsis || {
             echo "=== 构建失败，收集链接器现场 ==="
             ls -la ld.exe.stackdump 2>/dev/null && tail -40 ld.exe.stackdump

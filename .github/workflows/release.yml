@@ -317,6 +317,10 @@ jobs:
               gh release edit "$TAG" -R "$GITHUB_REPOSITORY" \
                 --title "Causeway ${TAG#v}" --notes-file "$notes_file"
             fi
+            # 删过再建的 tag 会让 GitHub 把关联的 Release 变成草稿（2026-12-11 踩过），
+            # 所以每次收尾都显式置回已发布，避免“发了但外面看不到”。
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
+            gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,url,name
           else
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" "${files[@]}" \
               --title "Causeway ${TAG#v}" "${notes_args[@]}"

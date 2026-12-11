@@ -276,6 +276,20 @@ Object.assign(ctx, {
 workspace.onNewSession = () => openHostPicker(newSessionButton);
 // 标签右键的「重新连接」和空状态里的主机快捷键都走同一条开会话路径
 workspace.onOpenHost = (host) => void openSession(host);
+// 断线终端里按回车：原地重连同一个会话 id（终端缓冲、标签都不动），
+// 口令照旧走 requestCredentials，没记住就弹框问一次
+sessions.onReconnectRequest = async (sessionId) => {
+  const record = sessions.get(sessionId);
+  if (!record || record.status !== "closed") return false;
+  const host = hosts.find((item) => item.id === record.hostId);
+  if (!host) {
+    toast("主机已被删除", true);
+    return false;
+  }
+  if (!(await requestCredentials(host))) return false;
+  await connectWithCredentialRetry(sessionId, host);
+  return true;
+};
 // 分屏：按同一主机再开一条独立会话（独立 SSH 连接），交给 workspace 挂到第二屏
 workspace.onCreateSessionFor = async (hostId) => {
   const host = hosts.find((item) => item.id === hostId);

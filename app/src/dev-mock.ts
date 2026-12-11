@@ -796,6 +796,8 @@ export function installMockBackend(): void {
             term: "xterm-256color",
             message: "",
           };
+          // 断线重连会带着同一个会话 id 再来一次，先清掉旧记录免得列表里出两条
+          state.sessions = state.sessions.filter((item) => item.id !== sessionId);
           state.sessions.push(info);
           const timers: number[] = [];
           timers.push(
@@ -826,6 +828,25 @@ export function installMockBackend(): void {
             if (ch === "\r") {
               const command = buffer.trim();
               buffer = "";
+              // exit / logout 在真实主机上会关掉 shell：预览里也照此断开，
+              // 这样才能验证「断线后按 Enter 重连」这条路径
+              if (command === "exit" || command === "logout") {
+                emit("ssh:data", {
+                  sessionId,
+                  data: toBase64(`${echo}\r\nConnection to ${host?.host ?? "mock"} closed.\r\n`),
+                });
+                session.status = "closed";
+                session.message = "远端主动断开";
+                emit("session:status", {
+                  sessionId,
+                  status: "closed",
+                  message: session.message,
+                  session,
+                });
+                emit("ssh:closed", { sessionId, reason: session.message });
+                lineBuffers.delete(sessionId);
+                return null;
+              }
               emit("ssh:data", {
                 sessionId,
                 data: toBase64(`${echo}\r\n${fakeOutput(command)}\r\n${prompt(host)}`),

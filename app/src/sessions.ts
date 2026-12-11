@@ -122,6 +122,14 @@ export class Sessions {
   private observer: ResizeObserver | null = null;
   /** 用户点了「本次会话不再提示」的会话（只活在内存里，重开窗口就恢复提醒） */
   private pasteQuiet = new Set<string>();
+  /** 正在走重连流程的会话：连按回车不能开出两条连接 */
+  private reconnecting = new Set<string>();
+
+  /**
+   * 断线终端里按回车时的重连入口，由 main 注入（它才知道主机列表与口令询问）。
+   * 返回 true 表示已发起连接；false 表示用户取消 / 主机已删除。
+   */
+  onReconnectRequest: ((sessionId: string) => Promise<boolean>) | null = null;
 
   async init(): Promise<void> {
     this.disposers.push(
@@ -212,7 +220,7 @@ export class Sessions {
     }
     const record = this.records.get(id);
     if (!record || record.status === "closed") {
-      toast("当前会话已断开", true);
+      toast("当前会话已断开，在终端里按 Enter 重新连接", true);
       return false;
     }
     const payload = enter ? `${text}\r` : text;
@@ -277,6 +285,34 @@ export class Sessions {
       const message = errorText(error);
       this.markClosed(id, message);
       return message;
+    }
+  }
+
+  /**
+   * 断线重连：**原地**复用同一个会话 id 与终端实例，
+   * 滚动缓冲、标签位置、标签标题都不动（对比标签菜单的「重新连接」是关旧开新）。
+   * 口令询问与主机查找在注入的回调里完成；返回是否真的发起了连接。
+   */
+  async reconnect(id: string): Promise<boolean> {
+    const entry = this.terms.get(id);
+    const record = this.records.get(id);
+    if (!entry || !record || record.status !== "closed" || this.reconnecting.has(id)) return false;
+    this.reconnecting.add(id);
+    entry.term.write("\r\n\x1b[2m[正在重新连接…]\x1b[0m\r\n");
+    try {
+      const started = (await this.onReconnectRequest?.(id)) ?? false;
+      // 等口令框期间用户可能已经关掉这个标签，别再往废弃实例里写
+      if (!started && this.terms.get(id) === entry) {
+        entry.term.write("\x1b[2m[已取消重连]\x1b[0m\r\n");
+      }
+      return started;
+    } catch (error) {
+      if (this.terms.get(id) === entry) {
+        entry.term.write(`\x1b[2m[重连失败：${errorText(error)}]\x1b[0m\r\n`);
+      }
+      return false;
+    } finally {
+      this.reconnecting.delete(id);
     }
   }
 
@@ -446,13 +482,19 @@ export class Sessions {
         entry.zmodem.onUserKey(data);
         return;
       }
+      const record = this.records.get(id);
+      // 已断开：pty 那头已经没有会话了，输入送过去只会拿到「会话不存在」。
+      // 这时只认回车 —— 它是终端里的「重建连接」键；其它按键静默丢弃，
+      // 免得用户以为命令还在往下发。
+      if (!record || record.status === "closed") {
+        if (data === "\r" || data === "\n") void this.reconnect(id);
+        return;
+      }
       void api
         .shellWrite(id, bytesToBase64(new TextEncoder().encode(data)))
         .catch(() => undefined);
       const lines = entry.tracker.feed(data);
       if (!lines.length || !getPrefs().captureTerminalHistory) return;
-      const record = this.records.get(id);
-      if (!record || record.status === "closed") return;
       for (const line of lines) {
         void pushHistory({
           command: line,
@@ -538,7 +580,9 @@ export class Sessions {
       // 连接断了，正在跑的 rz / sz 不可能再继续，先把进度卡片收掉
       entry.zmodem.abortTransfer();
       const suffix = reason ? `：${reason}` : "";
-      entry.term.write(`\r\n\x1b[2m[连接已断开${suffix}]\x1b[0m\r\n`);
+      entry.term.write(
+        `\r\n\x1b[2m[连接已断开${suffix}]\x1b[0m\r\n\x1b[2m[按 Enter 重新连接]\x1b[0m\r\n`,
+      );
     }
     this.emit();
   }

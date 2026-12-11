@@ -56,6 +56,19 @@ jobs:
             mingw-w64-x86_64-openssl
           path-type: inherit
 
+      # pacman 里的 openssl 已经是 4.x，静态链接（OPENSSL_STATIC=1）时 ld 只回一个
+      # `collect2: error: ld returned 8 exit status`，看不出原因（2026-12-11）。
+      # 退回仓库脚本 pins 的 3.6.5-1：和本机 app/vendor/openssl 完全同一份静态库，
+      # 本机一直能链过。等哪天验证过 4.x 再放开。
+      - name: 固定 OpenSSL 3.6.5 静态库
+        shell: msys2 {0}
+        run: |
+          ver=3.6.5-1
+          pkg="mingw-w64-x86_64-openssl-$ver-any.pkg.tar.zst"
+          curl -fsSL -m 120 -o "/tmp/$pkg" "https://mirror.msys2.org/mingw/mingw64/$pkg"
+          pacman --noconfirm -U "/tmp/$pkg"
+          grep -m1 OPENSSL_VERSION_TEXT /mingw64/include/openssl/opensslv.h
+
       # **不要假定装在 C:\msys64**：setup-msys2 可能把 MSYS2 释放到 runner 的临时目录，
       # 而镜像自带的 C:\msys64 里也有 gcc —— 于是 gcc 找得到、openssl 头文件却在另一处，
       # openssl-sys 报 `openssl/opensslv.h: No such file or directory`（2026-12-11 就栽在这）。
@@ -102,6 +115,11 @@ jobs:
           echo "OPENSSL_DIR=$OPENSSL_DIR"
           which gcc && gcc --version | head -1
           ls "$OPENSSL_DIR/include/openssl/opensslv.h"
+          grep -m1 OPENSSL_VERSION_TEXT "$OPENSSL_DIR/include/openssl/opensslv.h"
+          # 先证一下这套 gcc/ld 能链出最简 exe：链不了就在这里失败，别等大链接排在后面
+          printf 'int main(void){return 0;}\n' > probe.c
+          gcc probe.c -o probe.exe && echo "toolchain link ok"
+          rm -f probe.c probe.exe
           npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
 
       - uses: actions/upload-artifact@v4

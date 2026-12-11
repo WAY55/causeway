@@ -14,12 +14,15 @@
 import { api } from "./api";
 import { isThemeChoice, type ThemeChoice } from "./theme";
 
-export type PaneKey = "hosts" | "history" | "snippets";
+export type PaneKey = "hosts" | "history" | "snippets" | "files";
 export type Dock = "left" | "right" | "bottom" | "float";
 /** 有实体停靠区的位置（浮动不算分区，拖拽检测用） */
 export type Area = "left" | "right" | "bottom";
 
-export const PANE_KEYS: PaneKey[] = ["hosts", "history", "snippets"];
+export const PANE_KEYS: PaneKey[] = ["hosts", "history", "snippets", "files"];
+
+/** 文件窗格的呈现方式：详细信息列表 / 图标磁贴 */
+export type FilesView = "list" | "grid";
 export const AREAS: Area[] = ["left", "right", "bottom"];
 
 export const DOCK_LIMITS: Record<Area, { min: number; max: number; def: number }> = {
@@ -76,6 +79,10 @@ export interface UiPrefs {
   hostsCollapsed: string[];
   /** rz/sz 下载时上次选的目录，下次弹目录框默认落在这里；空串 = 用系统默认 */
   downloadDir: string;
+  /** 文件窗格的呈现方式 */
+  filesView: FilesView;
+  /** 文件窗格是否显示以 `.` 开头的条目 */
+  filesShowHidden: boolean;
 }
 
 export const LAYOUT_PRESETS: Array<{
@@ -92,6 +99,7 @@ export const LAYOUT_PRESETS: Array<{
       hosts: { visible: true, dock: "left" },
       history: { visible: true, dock: "bottom" },
       snippets: { visible: true, dock: "right" },
+      files: { visible: false, dock: "right" },
     },
   },
   {
@@ -102,6 +110,7 @@ export const LAYOUT_PRESETS: Array<{
       hosts: { visible: true, dock: "left" },
       history: { visible: true, dock: "bottom" },
       snippets: { visible: false, dock: "right" },
+      files: { visible: false, dock: "right" },
     },
   },
   {
@@ -112,6 +121,7 @@ export const LAYOUT_PRESETS: Array<{
       hosts: { visible: true, dock: "left" },
       history: { visible: false, dock: "bottom" },
       snippets: { visible: true, dock: "right" },
+      files: { visible: false, dock: "right" },
     },
   },
   {
@@ -122,6 +132,7 @@ export const LAYOUT_PRESETS: Array<{
       hosts: { visible: false, dock: "left" },
       history: { visible: false, dock: "bottom" },
       snippets: { visible: false, dock: "right" },
+      files: { visible: false, dock: "right" },
     },
   },
 ];
@@ -134,6 +145,9 @@ export function defaultPrefs(): UiPrefs {
       hosts: { visible: true, dock: "left", collapsed: false, order: 0 },
       history: { visible: true, dock: "bottom", collapsed: false, order: 1 },
       snippets: { visible: true, dock: "right", collapsed: false, order: 2 },
+      // 默认不打扰既有布局：从「查看 → 文件管理」或 Ctrl+Shift+F 打开，
+      // 打开后停靠在右侧，与常用命令同区（手风琴列）
+      files: { visible: false, dock: "right", collapsed: false, order: 3 },
     },
     docks: { left: 272, right: 292, bottom: 196 },
     captureTerminalHistory: true,
@@ -141,6 +155,8 @@ export function defaultPrefs(): UiPrefs {
     bottomTab: "history",
     hostsCollapsed: [],
     downloadDir: "",
+    filesView: "list",
+    filesShowHidden: true,
   };
 }
 
@@ -200,6 +216,14 @@ export function normalizePrefs(raw: unknown): UiPrefs {
   base.termFontSize = clampFontSize(source.termFontSize);
 
   if (typeof source.downloadDir === "string") base.downloadDir = source.downloadDir.trim();
+
+  // 文件窗格：未知取值一律回落默认，不做版本迁移
+  if (source.filesView === "list" || source.filesView === "grid") {
+    base.filesView = source.filesView;
+  }
+  if (typeof source.filesShowHidden === "boolean") {
+    base.filesShowHidden = source.filesShowHidden;
+  }
 
   // 主机分组折叠状态：只认字符串路径，顺手去重（旧路径找不到分组时自然被忽略）。
   // 空串是「未分组」这一伪分组的路径，必须保留，不能按 falsy 过滤掉。

@@ -880,6 +880,59 @@ export function installMockBackend(): void {
             { name: "app", path: "/app", isDir: true, size: 4096, modified: 0, permissions: 493 },
             { name: "README.md", path: "/README.md", isDir: false, size: 2048, modified: 0, permissions: 420 },
           ];
+        /* 文件管理窗格：只做「够用来预览界面」的假数据，不模拟权限语义 */
+        case "files_home":
+          return { path: a.elevated ? "/root" : "/home/demo" };
+        case "files_list": {
+          const dir = String(a.path ?? "/");
+          const at = (name: string, isDir: boolean, size: number, mode: number) => ({
+            name,
+            path: dir === "/" ? `/${name}` : `${dir}/${name}`,
+            isDir,
+            isLink: false,
+            size,
+            modified: Math.floor(Date.now() / 1000) - 3600,
+            permissions: (isDir ? 0o040000 : 0o100000) | mode,
+            owner: a.elevated ? "root" : "demo",
+            group: a.elevated ? "root" : "demo",
+          });
+          if (dir === "/" || dir === "/home") {
+            return [at("home", true, 4096, 0o755), at("etc", true, 4096, 0o755), at("var", true, 4096, 0o755)];
+          }
+          if (dir === "/root") {
+            return [
+              at(".bashrc", false, 3771, 0o644),
+              at(".ssh", true, 4096, 0o700),
+              at("deploy.sh", false, 812, 0o755),
+            ];
+          }
+          return [
+            at("logs", true, 4096, 0o755),
+            at("app.conf", false, 2048, 0o644),
+            at("README.md", false, 4096, 0o644),
+            at("backup.tar.gz", false, 8_388_608, 0o600),
+            at(".env", false, 96, 0o600),
+          ];
+        }
+        case "files_read":
+          return { path: a.path, content: "aGVsbG8gZnJvbSBkZXYtbW9jaw==", size: 20 };
+        case "files_sudo_state":
+          return null;
+        case "files_sudo_start":
+          // 空口令 = 后端会返回「需要 sudo 密码」，界面据此弹密码框
+          if (!a.password) {
+            throw "需要 sudo 密码";
+          }
+          return { user: "root", uid: 0, method: "password", home: "/root" };
+        case "files_sudo_stop":
+        case "files_write":
+        case "files_mkdir":
+        case "files_remove":
+        case "files_rename":
+        case "files_chmod":
+        case "files_upload":
+        case "files_download":
+          return null;
         case "tunnel_list":
           return [];
         case "history_list":

@@ -272,6 +272,8 @@ fn run_shell(
 
 pub enum SftpOp {
     List(String),
+    /// 登录用户家目录（`realpath(".")`），文件窗格首次定位用
+    Home,
     Read(String),
     Write(String, Vec<u8>),
     Upload(String, String),
@@ -279,6 +281,8 @@ pub enum SftpOp {
     Mkdir(String),
     Remove(String, bool),
     Rename(String, String),
+    /// 八进制权限，例如 0o644
+    Chmod(String, u32),
 }
 
 #[derive(Clone)]
@@ -325,13 +329,19 @@ fn to_entry(path: &Path, stat: &ssh2::FileStat) -> SftpEntry {
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string_lossy().to_string());
+    let perm = stat.perm.unwrap_or(0);
     SftpEntry {
         name,
         path: path.to_string_lossy().to_string(),
         is_dir: stat.is_dir(),
+        // S_IFLNK：符号链接在 SFTP 里由 lstat 结果判定，指向的目录不算目录
+        is_link: perm & 0o170000 == 0o120000,
         size: stat.size.unwrap_or(0),
         modified: stat.mtime.unwrap_or(0) as u32,
-        permissions: stat.perm.unwrap_or(0),
+        permissions: perm,
+        // SFTP 协议只给数字 uid/gid，拿不到用户名；界面在两处显示口径不同是有意的
+        owner: stat.uid.map(|v| v.to_string()).unwrap_or_default(),
+        group: stat.gid.map(|v| v.to_string()).unwrap_or_default(),
     }
 }
 
@@ -397,6 +407,13 @@ fn remove_recursive(sftp: &ssh2::Sftp, path: &str) -> AppResult<()> {
 fn handle_sftp(sftp: &ssh2::Sftp, op: SftpOp) -> AppResult<Value> {
     match op {
         SftpOp::List(dir) => list_dir(sftp, &dir),
+        SftpOp::Home => {
+            // realpath(".") 由服务端解析，得到登录用户的绝对家目录（避免前端猜 /home/xxx）
+            let home = sftp
+                .realpath(Path::new("."))
+                .map_err(|e| AppError::new(format!("读取家目录失败: {e}")))?;
+            Ok(json!({ "path": home.to_string_lossy() }))
+        }
         SftpOp::Read(path) => {
             let data = read_remote(sftp, &path, 4 * 1024 * 1024)?;
             Ok(json!({ "path": path, "content": b64(&data), "size": data.len() }))
@@ -439,6 +456,19 @@ fn handle_sftp(sftp: &ssh2::Sftp, op: SftpOp) -> AppResult<Value> {
             sftp.rename(Path::new(&from), Path::new(&to), None)
                 .map_err(|e| AppError::new(format!("重命名失败: {e}")))?;
             Ok(json!({ "from": from, "to": to }))
+        }
+        SftpOp::Chmod(path, mode) => {
+            let attr = ssh2::FileStat {
+                size: None,
+                uid: None,
+                gid: None,
+                perm: Some(mode),
+                atime: None,
+                mtime: None,
+            };
+            sftp.setstat(Path::new(&path), attr)
+                .map_err(|e| AppError::new(format!("修改权限失败: {e}")))?;
+            Ok(json!({ "path": path, "mode": mode }))
         }
     }
 }

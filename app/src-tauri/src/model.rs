@@ -197,15 +197,23 @@ pub struct ExecResult {
     pub truncated: bool,
 }
 
+/// 文件窗格与 SFTP 工具页共用的一行记录。
+///
+/// `permissions` 里的高 16 位带有文件类型（与 POSIX `st_mode` 一致），
+/// `is_dir` / `is_link` 是给界面直接用的便捷字段；SFTP 与提权通道都按同一口径填。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SftpEntry {
     pub name: String,
     pub path: String,
     pub is_dir: bool,
+    pub is_link: bool,
     pub size: u64,
     pub modified: u32,
     pub permissions: u32,
+    /// 所有者 / 所属组。SFTP 通道只能拿到数字 uid/gid，提权通道给的是名字。
+    pub owner: String,
+    pub group: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

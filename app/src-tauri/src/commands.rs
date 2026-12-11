@@ -14,6 +14,7 @@ use crate::mcp;
 use crate::mcp::tools::target_for;
 use crate::model::{HistoryEntry, Host, LockState, SessionInfo, Settings, Snippet, TunnelInfo};
 use crate::session;
+use crate::ssh::elevated;
 use crate::ssh::svc::{self, SftpOp};
 use crate::state::AppState;
 use crate::{lock, log_error, log_info, log_warn, paths, secret, store};
@@ -174,6 +175,8 @@ pub fn delete_host(state: State<'_, Arc<AppState>>, host_id: String) -> Result<(
     state.unlocked.lock().unwrap().remove(&host_id);
     session::close_host(&state, &host_id);
     state.sftps.lock().unwrap().remove(&host_id);
+    // 主机没了，它名下的提权 root shell 也要断：否则 root 会话一直挂在远端
+    state.elevated.lock().unwrap().remove(&host_id);
     // 主机没了，它名下的隧道也要停：否则本地端口一直占着，列表里留孤儿
     let stopped = stop_host_tunnels(&state, &host_id);
     if stopped > 0 {
@@ -988,6 +991,213 @@ pub async fn sftp_download(
 #[tauri::command]
 pub fn sftp_close(state: State<'_, Arc<AppState>>, host_id: String) {
     state.sftps.lock().unwrap().remove(&host_id);
+}
+
+// ------------------------------------------------------------------ 文件窗格
+
+/// 文件窗格的统一入口：`elevated` 决定走 SFTP（登录用户）还是常驻 root shell。
+///
+/// 两条通道返回同一个 `SftpEntry` 结构，界面不必关心数据来自哪边；
+/// 提权状态按主机存在 `state.elevated` 里，未建立时直接报错而不是静默回落——
+/// 静默回落会让用户以为自己在 root 下操作，实际是普通用户。
+async fn files_call(
+    state: &Arc<AppState>,
+    host_id: &str,
+    elevated: bool,
+    op: SftpOp,
+) -> Result<Value, String> {
+    if !elevated {
+        return sftp_call(state, host_id, op).await;
+    }
+    let handle = state
+        .elevated
+        .lock()
+        .unwrap()
+        .get(host_id)
+        .cloned()
+        .ok_or_else(|| "提权会话未建立，请先切换为 root".to_string())?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    handle
+        .tx
+        .send((op, tx))
+        .map_err(|_| "提权会话已关闭".to_string())?;
+    blocking(move || {
+        rx.recv()
+            .map_err(|_| "提权会话无响应".to_string())?
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn files_home(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(&state, &host_id, elevated, SftpOp::Home).await
+}
+
+#[tauri::command]
+pub async fn files_list(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    path: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(&state, &host_id, elevated, SftpOp::List(path)).await
+}
+
+#[tauri::command]
+pub async fn files_read(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    path: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(&state, &host_id, elevated, SftpOp::Read(path)).await
+}
+
+#[tauri::command]
+pub async fn files_write(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    path: String,
+    content: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(
+        &state,
+        &host_id,
+        elevated,
+        SftpOp::Write(path, content.into_bytes()),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn files_mkdir(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    path: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(&state, &host_id, elevated, SftpOp::Mkdir(path)).await
+}
+
+#[tauri::command]
+pub async fn files_remove(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    path: String,
+    recursive: bool,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(&state, &host_id, elevated, SftpOp::Remove(path, recursive)).await
+}
+
+#[tauri::command]
+pub async fn files_rename(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    from: String,
+    to: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(&state, &host_id, elevated, SftpOp::Rename(from, to)).await
+}
+
+#[tauri::command]
+pub async fn files_chmod(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    path: String,
+    mode: u32,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(&state, &host_id, elevated, SftpOp::Chmod(path, mode)).await
+}
+
+#[tauri::command]
+pub async fn files_upload(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    local_path: String,
+    remote_path: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(
+        &state,
+        &host_id,
+        elevated,
+        SftpOp::Upload(local_path, remote_path),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn files_download(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    remote_path: String,
+    local_path: String,
+    elevated: bool,
+) -> Result<Value, String> {
+    let state = local_state(&state);
+    files_call(
+        &state,
+        &host_id,
+        elevated,
+        SftpOp::Download(remote_path, local_path),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn files_sudo_state(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+) -> Option<elevated::ElevationInfo> {
+    state
+        .elevated
+        .lock()
+        .unwrap()
+        .get(&host_id)
+        .map(|handle| handle.info.clone())
+}
+
+/// 建立提权通道。`password` 为空表示「先试试 NOPASSWD」，失败会返回 "需要 sudo 密码"。
+#[tauri::command]
+pub async fn files_sudo_start(
+    state: State<'_, Arc<AppState>>,
+    host_id: String,
+    password: Option<String>,
+) -> Result<elevated::ElevationInfo, String> {
+    let state = local_state(&state);
+    // 同一主机只允许一条 root shell：旧的先收掉，避免 sudo 会话泄漏
+    state.elevated.lock().unwrap().remove(&host_id);
+    let target = target_for(&state, &host_id)?;
+    let (handle, info) = blocking(move || {
+        elevated::start_elevated(target, password).map_err(|e| e.to_string())
+    })
+    .await?;
+    state.elevated.lock().unwrap().insert(host_id, handle);
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn files_sudo_stop(state: State<'_, Arc<AppState>>, host_id: String) {
+    // 丢掉 Sender 后 worker 的 recv 立即返回错误，随后自行 `exit` 并断开连接
+    state.elevated.lock().unwrap().remove(&host_id);
 }
 
 // ------------------------------------------------------------------ 隧道

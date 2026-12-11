@@ -26,6 +26,7 @@ import {
   onUnlocked,
 } from "./lock";
 import { createHistoryPane } from "./panes/history-pane";
+import { createFilesPane } from "./panes/files-pane";
 import { createHostsPane } from "./panes/hosts-pane";
 import { createSnippetsPane } from "./panes/snippets-pane";
 import { LEVEL_NAME } from "./permissions";
@@ -117,6 +118,7 @@ const layout = new Layout(bodyEl, [
   { key: "hosts", title: "主机", icon: "host", create: () => createHostsPane(ctx) },
   { key: "history", title: "历史命令", icon: "history", create: () => createHistoryPane(ctx) },
   { key: "snippets", title: "常用命令", icon: "snippets", create: () => createSnippetsPane(ctx) },
+  { key: "files", title: "文件管理", icon: "folder", create: () => createFilesPane(ctx) },
 ]);
 
 const workspace = new Workspace(layout.stage, sessions, () => hosts);
@@ -502,6 +504,14 @@ function viewEntries(): MenuEntry[] {
       checked: prefs.panes.snippets.visible,
       run: () => togglePane("snippets"),
     },
+    {
+      kind: "item",
+      label: "文件管理",
+      icon: "folder",
+      accel: "Ctrl+Shift+F",
+      checked: prefs.panes.files.visible,
+      run: () => togglePane("files"),
+    },
     { kind: "sep" },
     { kind: "head", label: "布局方案" },
     ...LAYOUT_PRESETS.map<MenuEntry>((item) => ({
@@ -714,6 +724,7 @@ function showShortcuts(): void {
         <span>立即加锁</span><b>${lockHint}</b>
         <span>历史命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>J</kbd></b>
         <span>常用命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>K</kbd></b>
+        <span>文件管理窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd></b>
         <span>查找条内 上/下一个</span><b><kbd>Shift</kbd><kbd>Enter</kbd> / <kbd>Enter</kbd></b>
         <span>执行命令页</span><b><kbd>Ctrl</kbd><kbd>Enter</kbd></b>
         <span>关闭弹层 / 清空搜索</span><b><kbd>Esc</kbd></b>
@@ -975,7 +986,7 @@ window.addEventListener(
     }
     if (!event.shiftKey) return;
 
-    const handled = ["t", "w", "b", "j", "k", "d", "e"].includes(key);
+    const handled = ["t", "w", "b", "j", "k", "d", "e", "f"].includes(key);
     if (!handled) return;
     event.preventDefault();
     event.stopPropagation();
@@ -985,6 +996,7 @@ window.addEventListener(
     else if (key === "b") togglePane("hosts");
     else if (key === "j") togglePane("history");
     else if (key === "k") togglePane("snippets");
+    else if (key === "f") togglePane("files");
     else if (key === "d") workspace.splitActive("row");
     else if (key === "e") workspace.splitActive("column");
   },

@@ -9,6 +9,7 @@ use crate::mcp::ServerHandle;
 use crate::groups::GroupBook;
 use crate::model::{HistoryEntry, Host, SessionInfo, Settings, Snippet, TunnelInfo};
 use crate::ssh::svc::{ShellHandle, SftpHandle, TunnelHandle};
+use crate::ssh::elevated::ElevatedHandle;
 
 /// 解锁口令的失败计数与冷却。
 ///
@@ -29,6 +30,8 @@ pub struct AppState {
     pub sessions: Mutex<Vec<SessionInfo>>,
     pub shells: Mutex<HashMap<String, ShellHandle>>,
     pub sftps: Mutex<HashMap<String, SftpHandle>>,
+    /// 提权通道：按主机常驻一条 root shell。键为 hostId，不跨主机复用。
+    pub elevated: Mutex<HashMap<String, ElevatedHandle>>,
     pub tunnels: Mutex<HashMap<String, (TunnelInfo, TunnelHandle)>>,
     pub pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
     pub mcp: Mutex<Option<ServerHandle>>,
@@ -56,6 +59,7 @@ impl AppState {
             sessions: Mutex::new(Vec::new()),
             shells: Mutex::new(HashMap::new()),
             sftps: Mutex::new(HashMap::new()),
+            elevated: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             mcp: Mutex::new(None),

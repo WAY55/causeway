@@ -4432,3 +4432,602 @@ body.is-locked .app {
   opacity: 0.6;
   cursor: default;
 }
+
+/* ---------------------------------------------------- 文件管理窗格
+   定位：可停靠（左/右/底部/浮动）的常驻文件浏览器，跟随活动会话。
+   窄容器（底部停靠）时自动隐藏「权限 / 所有者」两列，只留名称、大小、时间。
+   -------------------------------------------------------------------------- */
+
+.files-pane {
+  /* 容器查询的锚点：列宽按窗格自身宽度收缩，而不是按窗口 */
+  container-type: inline-size;
+}
+
+.files-tools {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 8px 8px;
+}
+
+/* 身份徽标：默认登录用户，提权后整块转为警示色（不能靠细节暗示，必须一眼可辨） */
+.files-id {
+  /* 允许在窄窗格里收缩：长用户名走 ellipsis，而不是把右边的导航按钮挤出边界 */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 9px;
+  gap: 6px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+
+.files-id:hover {
+  color: var(--text);
+}
+
+.files-id-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.files-id-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+
+.files-id-caret {
+  display: none;
+}
+
+.files-id.is-root {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.files-id.is-root .files-id-dot {
+  background: var(--danger);
+}
+
+.files-nav {
+  font-size: 15px;
+  line-height: 1;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.files-crumb-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.files-crumbs {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  padding: 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  scrollbar-width: thin;
+}
+
+.files-crumbs::-webkit-scrollbar {
+  height: 3px;
+}
+
+.crumb {
+  flex: none;
+  height: 20px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.crumb:hover {
+  background: var(--hover);
+  border: 0;
+  color: var(--text);
+}
+
+.crumb.is-leaf {
+  color: var(--text);
+}
+
+.crumb-sep {
+  flex: none;
+  color: var(--text-3);
+  font-size: 10px;
+}
+
+.crumbs-hint {
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.files-address {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.files-address[hidden] {
+  display: none;
+}
+
+.files-crumbs[hidden] {
+  display: none;
+}
+
+/* 工具行：过滤器 + 呈现方式 + 隐藏项 + 新建/上传 共用一行。
+   宽窗格（底部停靠）省下一行高度；窄窗格（右停靠约 290px）允许换行，
+   换成两行时高度与原来「过滤行 + 操作行」持平，不会额外占地方。 */
+.files-bottom-row {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.files-bottom-row .filter {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.files-bottom-row .seg,
+.files-bottom-row .icon-btn,
+.files-bottom-row .mini {
+  flex: none;
+}
+
+.files-bottom-row .seg {
+  display: inline-flex;
+  flex: none;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.files-bottom-row .seg button {
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-3);
+}
+
+.files-bottom-row .seg button.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.files-bottom-row .mini.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* 提权横幅：持续可见，不随鼠标移开消失。窄窗格里允许换行，但文字不能被挤成一列 */
+.files-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.files-banner[hidden] {
+  display: none;
+}
+
+.files-banner-icon {
+  display: flex;
+  flex: none;
+}
+
+.files-banner-text {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.files-banner button {
+  flex: none;
+  margin-left: auto;
+}
+
+.files-view {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* -------------------------------------------------- 列表 */
+
+.files-table {
+  width: 100%;
+  /* 固定布局：列宽由下面的类决定，名称列吃掉剩余空间。
+     320px 是「名称 + 大小 + 时间」能读的最小宽度；再窄就让 .files-view 横向滚动，
+     而不是把某一列藏掉——文件管理里时间是有用信息，不该无声消失。 */
+  min-width: 280px;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.files-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 4px 8px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.files-table th:hover {
+  color: var(--text-2);
+}
+
+.files-table th.is-sorted {
+  color: var(--accent);
+}
+
+.files-table th.num {
+  text-align: right;
+}
+
+.files-table td {
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.files-table .files-size {
+  width: 74px;
+}
+
+.files-table .files-time {
+  width: 96px;
+}
+
+.files-table .files-perm {
+  width: 92px;
+}
+
+.files-table .files-owner {
+  width: 100px;
+}
+
+.files-table td.num {
+  text-align: right;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.files-row {
+  cursor: default;
+}
+
+.files-row:hover td {
+  background: var(--hover);
+}
+
+.files-row.is-selected td {
+  background: var(--active);
+}
+
+.files-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fe-glyph {
+  display: inline-flex;
+  vertical-align: -3px;
+  margin-right: 5px;
+}
+
+.fe-label {
+  color: var(--text);
+}
+
+.fe-tag {
+  margin-left: 5px;
+  padding: 0 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  color: var(--text-3);
+  font-size: 9.5px;
+}
+
+.files-perm,
+.files-owner {
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.files-owner {
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.perm {
+  font-family: var(--font-mono);
+  letter-spacing: 0.3px;
+}
+
+.perm .p-off {
+  color: var(--text-3);
+  opacity: 0.45;
+}
+
+.perm .p-r {
+  color: var(--text-2);
+}
+
+.perm .p-w {
+  color: var(--accent);
+}
+
+.perm .p-x {
+  color: var(--ok);
+}
+
+/* 条目的文件类型着色：只用主题里已有的语义色，不硬编码 */
+.fe-glyph[data-kind="dir"],
+.tile-glyph[data-kind="dir"] {
+  color: var(--accent);
+}
+
+.fe-glyph[data-kind="image"],
+.tile-glyph[data-kind="image"] {
+  color: var(--ok);
+}
+
+.fe-glyph[data-kind="archive"],
+.tile-glyph[data-kind="archive"],
+.fe-glyph[data-kind="exec"],
+.tile-glyph[data-kind="exec"] {
+  color: var(--warn);
+}
+
+.fe-glyph[data-kind="code"],
+.tile-glyph[data-kind="code"] {
+  color: var(--accent-hover);
+}
+
+.fe-glyph[data-kind="link"],
+.tile-glyph[data-kind="link"],
+.fe-glyph[data-kind="text"],
+.tile-glyph[data-kind="text"],
+.fe-glyph[data-kind="file"],
+.tile-glyph[data-kind="file"] {
+  color: var(--text-2);
+}
+
+/* -------------------------------------------------- 图标网格 */
+
+.files-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
+  gap: 4px;
+  padding: 8px;
+  min-width: 0;
+}
+
+.file-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  height: auto;
+  padding: 8px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-2);
+  cursor: default;
+}
+
+.file-tile:hover {
+  background: var(--hover);
+  border-color: var(--border);
+}
+
+.file-tile.is-selected {
+  background: var(--active);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.tile-glyph {
+  display: flex;
+}
+
+.tile-name {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tile-meta {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+/* -------------------------------------------------- 状态与空态 */
+
+.files-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.files-foot-main {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-foot-mode {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  font-size: 9.5px;
+}
+
+.files-foot-mode.is-root {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.files-foot-hint {
+  color: var(--text-3);
+}
+
+.files-empty {
+  padding: 26px 14px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  line-height: 1.9;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.files-empty-hint {
+  color: var(--text-3);
+  opacity: 0.75;
+  font-size: 11px;
+}
+
+.files-empty-row {
+  padding: 18px;
+  text-align: center;
+  color: var(--text-3);
+}
+
+.files-loading {
+  padding: 22px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.files-error {
+  margin: 10px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.7;
+  word-break: break-word;
+}
+
+/* 窄窗格先丢「权限 / 所有者」：这两列信息可以右键菜单里看到，名称/大小/时间必须保留 */
+@container (max-width: 520px) {
+  .files-perm,
+  .files-owner {
+    display: none;
+  }
+
+  /* 窄窗格：过滤器独占一行，其余按钮整体落到第二行 —— 比让「目录/文件/上传」
+     孤零零换行更整齐，两行高度与旧的「过滤行 + 操作行」持平。 */
+  .files-bottom-row .filter {
+    flex: 1 1 100%;
+  }
+}
+
+/* -------------------------------------------------- 编辑器弹窗 */
+
+.modal.files-editor {
+  display: flex;
+  flex-direction: column;
+  width: min(780px, 92vw);
+  max-height: 84vh;
+}
+
+.files-editor textarea {
+  flex: 1;
+  min-height: 280px;
+  margin: 6px 0 12px;
+  padding: 10px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.6;
+  resize: vertical;
+  white-space: pre;
+  overflow: auto;
+  tab-size: 2;
+}
+
+.files-editor textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.files-editor .modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+

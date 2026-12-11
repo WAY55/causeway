@@ -108,9 +108,27 @@ export interface SftpEntry {
   name: string;
   path: string;
   isDir: boolean;
+  /** 符号链接：`isDir` 按 lstat 结果判断，指向目录的链接本身不算目录 */
+  isLink: boolean;
   size: number;
   modified: number;
+  /** POSIX st_mode：高 16 位含文件类型，低 12 位是权限 */
   permissions: number;
+  /** SFTP 通道给数字 uid/gid，提权通道给用户名/组名 */
+  owner: string;
+  group: string;
+}
+
+/** 文件窗格与 SFTP 工具页共用同一份条目结构 */
+export type FileEntry = SftpEntry;
+
+/** 提权通道的身份信息 */
+export interface ElevationInfo {
+  user: string;
+  uid: number;
+  /** nopasswd（免密 sudo）| password（本次输入口令认证） */
+  method: string;
+  home: string;
 }
 
 export interface TunnelInfo {
@@ -388,6 +406,37 @@ export const api = {
   sftpDownload: (hostId: string, remotePath: string, localPath: string) =>
     invoke<unknown>("sftp_download", { hostId, remotePath, localPath }),
   sftpClose: (hostId: string) => invoke<void>("sftp_close", { hostId }),
+
+  /* ---------------------------------------------------------------- 文件窗格
+   * 统一入口：`elevated` 决定后端走 SFTP（登录用户）还是常驻 root shell（sudo）。
+   * 两条通道返回同一份 FileEntry，界面不关心来源。
+   */
+  filesHome: (hostId: string, elevated: boolean) =>
+    invoke<{ path: string }>("files_home", { hostId, elevated }),
+  filesList: (hostId: string, path: string, elevated: boolean) =>
+    invoke<FileEntry[]>("files_list", { hostId, path, elevated }),
+  filesRead: (hostId: string, path: string, elevated: boolean) =>
+    invoke<{ path: string; content: string; size: number }>("files_read", { hostId, path, elevated }),
+  filesWrite: (hostId: string, path: string, content: string, elevated: boolean) =>
+    invoke<unknown>("files_write", { hostId, path, content, elevated }),
+  filesMkdir: (hostId: string, path: string, elevated: boolean) =>
+    invoke<unknown>("files_mkdir", { hostId, path, elevated }),
+  filesRemove: (hostId: string, path: string, recursive: boolean, elevated: boolean) =>
+    invoke<unknown>("files_remove", { hostId, path, recursive, elevated }),
+  filesRename: (hostId: string, from: string, to: string, elevated: boolean) =>
+    invoke<unknown>("files_rename", { hostId, from, to, elevated }),
+  filesChmod: (hostId: string, path: string, mode: number, elevated: boolean) =>
+    invoke<unknown>("files_chmod", { hostId, path, mode, elevated }),
+  filesUpload: (hostId: string, localPath: string, remotePath: string, elevated: boolean) =>
+    invoke<unknown>("files_upload", { hostId, localPath, remotePath, elevated }),
+  filesDownload: (hostId: string, remotePath: string, localPath: string, elevated: boolean) =>
+    invoke<unknown>("files_download", { hostId, remotePath, localPath, elevated }),
+  /** 当前主机的提权通道状态；null = 普通模式 */
+  filesSudoState: (hostId: string) => invoke<ElevationInfo | null>("files_sudo_state", { hostId }),
+  /** password 为空 = 先试 NOPASSWD，失败会返回「需要 sudo 密码」 */
+  filesSudoStart: (hostId: string, password?: string) =>
+    invoke<ElevationInfo>("files_sudo_start", { hostId, password: password ?? null }),
+  filesSudoStop: (hostId: string) => invoke<void>("files_sudo_stop", { hostId }),
 
   tunnelStart: (hostId: string, localPort: number, remoteHost: string, remotePort: number) =>
     invoke<TunnelInfo>("tunnel_start", { hostId, localPort, remoteHost, remotePort }),

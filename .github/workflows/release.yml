@@ -266,12 +266,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          # 这个 job 没 checkout，gh 找不到 .git 会直接报 "not a git repository"，
+          # 所以每条命令都显式带 -R。另外 Linux 的 deb/AppImage 在 artifact 里保留了
+          # 子目录（deb/、appimage/），不能只写 dist/*。
+          shopt -s globstar nullglob
+          files=(dist/**/*.exe dist/**/*.dmg dist/**/*.deb dist/**/*.AppImage)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::dist 里没有可发布的产物"; ls -R dist; exit 1
+          fi
+          printf '待上传 %s 个文件：\n' "${#files[@]}"
+          printf '  %s\n' "${files[@]}"
           # 重跑时 Release 可能已存在（比如上次某个平台失败后重试），
           # 直接 upload --clobber，别让脚本撞 422。
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" "${files[@]}" --clobber
           else
-            gh release create "$TAG" dist/* \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" "${files[@]}" \
               --title "Causeway ${TAG#v}" \
               --generate-notes
           fi

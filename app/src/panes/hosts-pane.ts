@@ -9,6 +9,9 @@
  * 右键新增/改名/删除都在这里；分组本身的数据在 `stores/groups.ts`，
  * 写盘与「主机 group 字段、分组级权限一并改写」由 Rust 侧完成。
  *
+ * 右键分两路：分组头弹分组菜单，主机行弹与行尾「工具 / 编辑」同一份主机菜单，
+ * 两者都只在行内就地弹出，不抢选中态、也不改变单击即开会话的语义。
+ *
  * 行尾的小角标是这台主机当前在线的会话数：会话列表撤掉之后，
  * 「哪台机器还连着」仍然能一眼看见，不必去数标签。
  */
@@ -556,7 +559,14 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
       openGroupMenu(path, head);
       return;
     }
-    if (hostRow) return; // 主机行的右键留给原生菜单之外的默认行为（暂无）
+    if (hostRow) {
+      // 与行尾「工具 / 编辑」按钮同一个菜单，也和分组右键的交互对齐
+      event.preventDefault();
+      const host = hostById(hostRow.dataset.host as string);
+      if (!host) return;
+      openToolMenu(host, hostRow);
+      return;
+    }
 
     event.preventDefault();
     openRootMenu(listEl);
@@ -577,6 +587,7 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
       <div class="menu-sep"></div>
       <button type="button" data-tool="duplicate">${icon("copy", 13)} 复制主机</button>
       <button type="button" data-tool="edit">${icon("pencil", 13)} 编辑主机</button>
+      <button type="button" data-tool="export">${icon("export", 13)} 导出此主机…</button>
       <div class="menu-sep"></div>
       <button type="button" data-tool="delete" class="danger">${icon("trash", 13)} 删除主机</button>`;
     popover(anchor, menu, { width: 176 });
@@ -589,6 +600,14 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
           void ctx.duplicateHost(host);
         } else if (tool === "edit") {
           void ctx.editHost(host);
+        } else if (tool === "export") {
+          closePopover();
+          void openHostExport({
+            hosts: ctx.getHosts(),
+            book: getGroupBook(),
+            presetHosts: [host.id],
+          });
+          return;
         } else if (tool === "session") {
           void ctx.openSession(host);
         } else {

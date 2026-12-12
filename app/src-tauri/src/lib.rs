@@ -16,6 +16,7 @@ mod session;
 mod ssh;
 mod state;
 mod store;
+mod webview_guard;
 mod zmodem;
 
 use std::sync::Arc;
@@ -27,6 +28,8 @@ use crate::state::AppState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    webview_guard::init();
+    webview_guard::spawn_watchdog();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -180,6 +183,7 @@ pub fn run() {
             commands::mcp_confirm,
             commands::permission_defaults,
             commands::app_info,
+            commands::page_ready,
             zmodem::zmodem_open_read,
             zmodem::zmodem_read_chunk,
             zmodem::zmodem_open_write,

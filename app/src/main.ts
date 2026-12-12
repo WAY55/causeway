@@ -1059,6 +1059,10 @@ async function boot(): Promise<void> {
   syncStatus();
   syncLockUi();
 
+  // 首屏已经画出来了：告诉后端别再弹"界面未能加载"。放在有 await 的事件桥之前，
+  // 避免事件桥异常时误判成白屏。
+  void api.pageReady().catch(() => undefined);
+
   // 主题跟随系统时，系统切换深浅色要实时反映
   watchSystemTheme(() => {
     if (getPrefs().theme !== "auto") return;

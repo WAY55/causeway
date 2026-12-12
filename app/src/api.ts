@@ -492,6 +492,8 @@ export const api = {
   permissionDefaults: () => invoke<string[]>("permission_defaults"),
 
   appInfo: () => invoke<AppInfo>("app_info"),
+  /** 首屏渲染完成后报一次，后端据此判断白屏兜底要不要弹提示 */
+  pageReady: () => invoke<void>("page_ready"),
 };
 
 export function onSshData(handler: (sessionId: string, bytes: Uint8Array) => void): Promise<UnlistenFn> {

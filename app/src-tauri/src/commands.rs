@@ -1695,6 +1695,16 @@ pub fn app_info(state: State<'_, Arc<AppState>>) -> Value {
     })
 }
 
+/// 前端在首屏渲染完成后调用一次，供白屏兜底判断"页面真的跑起来了"。
+///
+/// 用前端上报而不是 `Builder::on_page_load`：后者只代表导航发生，
+/// 且在 2.12 + GNU 目标上实测会带崩启动（见 webview_guard 注释）；
+/// 前者要求 JS 执行到这一行，才说明真的有渲染。
+#[tauri::command]
+pub fn page_ready() {
+    crate::webview_guard::mark_ready();
+}
+
 pub fn random_token() -> String {
     use rand::Rng;
     let mut rng = rand::thread_rng();

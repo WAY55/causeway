@@ -30,6 +30,23 @@ fn u64_of(args: &Value, key: &str, default: u64) -> u64 {
     args.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
 }
 
+fn bool_of(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+/// 把「目标已存在」的结构化错误翻成 AI 能照做的一句话。
+///
+/// AI 客户端没有"点确认"这条路径，如果原样返回 `CW_EXISTS|{...}`，它只会以为
+/// 路径写错了或者权限有问题，然后换一条命令重试。必须明确告诉它：带 `overwrite=true`。
+fn overwrite_hint(message: String) -> String {
+    match crate::error::exists_hint(&message) {
+        Some((path, size)) => format!(
+            "目标已存在，本次未写入：{path}（{size} 字节）。确认要覆盖请带 overwrite=true 重新调用。"
+        ),
+        None => message,
+    }
+}
+
 /// 取端口参数。超出 1-65535 直接报错：`as u16` 会把 70000 静默截成 4464，
 /// 结果连到一个完全不相干的端口。
 fn port_of(args: &Value, key: &str, default: u16) -> Result<u16, String> {
@@ -235,12 +252,15 @@ pub fn tool_defs() -> Value {
               "host_id": str_p("主机 id"), "command": str_p("命令"),
               "timeout_ms": { "type": "integer", "description": "超时毫秒，默认 60000" }
           }, "required": ["host_id", "command"] } },
-        { "name": "ssh_sftp_upload", "description": "上传本地文件（写操作）",
-          "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "local_path": str_p("本地路径"), "remote_path": str_p("远端路径") }, "required": ["host_id", "local_path", "remote_path"] } },
-        { "name": "ssh_sftp_download", "description": "下载远端文件（写操作）",
-          "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "remote_path": str_p("远端路径"), "local_path": str_p("本地路径") }, "required": ["host_id", "remote_path", "local_path"] } },
-        { "name": "ssh_sftp_write", "description": "写入远端文本文件（写操作）",
-          "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "path": str_p("远端路径"), "content": str_p("文件内容") }, "required": ["host_id", "path", "content"] } },
+        { "name": "ssh_sftp_upload", "description": "上传本地文件（写操作）。目标已存在时不会覆盖，会返回冲突错误；确认覆盖需带 overwrite=true",
+          "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "local_path": str_p("本地路径"), "remote_path": str_p("远端路径"),
+              "overwrite": { "type": "boolean", "description": "允许覆盖已存在的同名远端文件，默认 false" } }, "required": ["host_id", "local_path", "remote_path"] } },
+        { "name": "ssh_sftp_download", "description": "下载远端文件（写操作）。本地已存在同名文件时不会覆盖，确认覆盖需带 overwrite=true",
+          "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "remote_path": str_p("远端路径"), "local_path": str_p("本地路径"),
+              "overwrite": { "type": "boolean", "description": "允许覆盖已存在的本地同名文件，默认 false" } }, "required": ["host_id", "remote_path", "local_path"] } },
+        { "name": "ssh_sftp_write", "description": "写入远端文本文件（写操作）。文件已存在时不会覆盖，确认覆盖需带 overwrite=true",
+          "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "path": str_p("远端路径"), "content": str_p("文件内容"),
+              "overwrite": { "type": "boolean", "description": "允许覆盖已存在的远端文件，默认 false" } }, "required": ["host_id", "path", "content"] } },
         { "name": "ssh_sftp_mkdir", "description": "创建远端目录（写操作）",
           "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "path": str_p("远端目录") }, "required": ["host_id", "path"] } },
         { "name": "ssh_sftp_delete", "description": "删除远端文件或目录（写操作）",
@@ -508,7 +528,7 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("上传 {} -> {}", s(args, "local_path"), s(args, "remote_path")), Risk::Transfer).await?;
-            let mut payload = sftp_call(state, &host_id, SftpOp::Upload(s(args, "local_path"), s(args, "remote_path"))).await?;
+            let mut payload = sftp_call(state, &host_id, SftpOp::Upload(s(args, "local_path"), s(args, "remote_path"), bool_of(args, "overwrite"))).await.map_err(overwrite_hint)?;
             attach_production_note(state, &host_id, &mut payload);
             Ok(payload)
         }
@@ -516,7 +536,7 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let host_id = s(args, "host_id");
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("下载 {} -> {}", s(args, "remote_path"), s(args, "local_path")), Risk::Transfer).await?;
-            let mut payload = sftp_call(state, &host_id, SftpOp::Download(s(args, "remote_path"), s(args, "local_path"))).await?;
+            let mut payload = sftp_call(state, &host_id, SftpOp::Download(s(args, "remote_path"), s(args, "local_path"), bool_of(args, "overwrite"))).await.map_err(overwrite_hint)?;
             attach_production_note(state, &host_id, &mut payload);
             Ok(payload)
         }
@@ -525,7 +545,7 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             let level = perm_for_host(state, &host_id);
             gate(state, level, name, &format!("写入远端文件 {}", s(args, "path")), Risk::Write).await?;
             let data = s(args, "content").into_bytes();
-            let mut payload = sftp_call(state, &host_id, SftpOp::Write(s(args, "path"), data)).await?;
+            let mut payload = sftp_call(state, &host_id, SftpOp::Write(s(args, "path"), data, bool_of(args, "overwrite"))).await.map_err(overwrite_hint)?;
             attach_production_note(state, &host_id, &mut payload);
             Ok(payload)
         }

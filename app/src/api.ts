@@ -432,15 +432,16 @@ export const api = {
     invoke<SftpEntry[]>("sftp_list", { hostId, path }),
   sftpRead: (hostId: string, path: string) =>
     invoke<{ path: string; content: string; size: number }>("sftp_read", { hostId, path }),
-  sftpWrite: (hostId: string, path: string, content: string) =>
-    invoke<unknown>("sftp_write", { hostId, path, content }),
+  sftpWrite: (hostId: string, path: string, content: string, overwrite = false) =>
+    invoke<unknown>("sftp_write", { hostId, path, content, overwrite }),
   sftpMkdir: (hostId: string, path: string) => invoke<unknown>("sftp_mkdir", { hostId, path }),
   sftpRemove: (hostId: string, path: string, recursive: boolean) =>
     invoke<unknown>("sftp_remove", { hostId, path, recursive }),
-  sftpUpload: (hostId: string, localPath: string, remotePath: string) =>
-    invoke<unknown>("sftp_upload", { hostId, localPath, remotePath }),
-  sftpDownload: (hostId: string, remotePath: string, localPath: string) =>
-    invoke<unknown>("sftp_download", { hostId, remotePath, localPath }),
+  /** `overwrite=false` 时若远端已存在同名文件，会抛 `CW_EXISTS|…`，用 `parseExists` 接住 */
+  sftpUpload: (hostId: string, localPath: string, remotePath: string, overwrite = false) =>
+    invoke<unknown>("sftp_upload", { hostId, localPath, remotePath, overwrite }),
+  sftpDownload: (hostId: string, remotePath: string, localPath: string, overwrite = false) =>
+    invoke<unknown>("sftp_download", { hostId, remotePath, localPath, overwrite }),
   sftpClose: (hostId: string) => invoke<void>("sftp_close", { hostId }),
 
   /* ---------------------------------------------------------------- 文件窗格
@@ -453,8 +454,8 @@ export const api = {
     invoke<FileEntry[]>("files_list", { hostId, path, elevated }),
   filesRead: (hostId: string, path: string, elevated: boolean) =>
     invoke<{ path: string; content: string; size: number }>("files_read", { hostId, path, elevated }),
-  filesWrite: (hostId: string, path: string, content: string, elevated: boolean) =>
-    invoke<unknown>("files_write", { hostId, path, content, elevated }),
+  filesWrite: (hostId: string, path: string, content: string, elevated: boolean, overwrite = false) =>
+    invoke<unknown>("files_write", { hostId, path, content, elevated, overwrite }),
   filesMkdir: (hostId: string, path: string, elevated: boolean) =>
     invoke<unknown>("files_mkdir", { hostId, path, elevated }),
   filesRemove: (hostId: string, path: string, recursive: boolean, elevated: boolean) =>
@@ -463,10 +464,10 @@ export const api = {
     invoke<unknown>("files_rename", { hostId, from, to, elevated }),
   filesChmod: (hostId: string, path: string, mode: number, elevated: boolean) =>
     invoke<unknown>("files_chmod", { hostId, path, mode, elevated }),
-  filesUpload: (hostId: string, localPath: string, remotePath: string, elevated: boolean) =>
-    invoke<unknown>("files_upload", { hostId, localPath, remotePath, elevated }),
-  filesDownload: (hostId: string, remotePath: string, localPath: string, elevated: boolean) =>
-    invoke<unknown>("files_download", { hostId, remotePath, localPath, elevated }),
+  filesUpload: (hostId: string, localPath: string, remotePath: string, elevated: boolean, overwrite = false) =>
+    invoke<unknown>("files_upload", { hostId, localPath, remotePath, elevated, overwrite }),
+  filesDownload: (hostId: string, remotePath: string, localPath: string, elevated: boolean, overwrite = false) =>
+    invoke<unknown>("files_download", { hostId, remotePath, localPath, elevated, overwrite }),
   /** 当前主机的提权通道状态；null = 普通模式 */
   filesSudoState: (hostId: string) => invoke<ElevationInfo | null>("files_sudo_state", { hostId }),
   /** password 为空 = 先试 NOPASSWD，失败会返回「需要 sudo 密码」 */

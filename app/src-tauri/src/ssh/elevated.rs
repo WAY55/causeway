@@ -21,10 +21,10 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use ssh2::{Channel, Session};
 
-use crate::error::{AppError, AppResult};
+use crate::error::{exists_error, AppError, AppResult};
 use crate::model::SftpEntry;
 use crate::ssh::conn::{open_session, Target};
-use crate::ssh::svc::SftpOp;
+use crate::ssh::svc::{local_meta, SftpOp};
 use crate::{log_error, log_info};
 
 /// 前端据此判断「该弹 sudo 密码框了」，不要改文案而不改前端。
@@ -367,6 +367,33 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// 远端目标是否已存在（提权通道没有 SFTP 的 `stat`，只能用 shell 探一次）。
+///
+/// `stat -c` 在 GNU 与 busybox 上都有；真拿不到大小时退化成"存在但未知大小"，
+/// 仍然会弹确认，不会因此放过一次覆盖。
+fn remote_probe(
+    ch: &mut Channel,
+    acc: &mut Vec<u8>,
+    path: &str,
+) -> AppResult<Option<(u64, Option<u64>)>> {
+    let body = format!(
+        "if [ -e {p} ]; then stat -c '%s %Y' {p} 2>/dev/null || echo 0 0; fi",
+        p = quote(path)
+    );
+    let (payload, code) = run(ch, acc, &body)?;
+    if code != 0 {
+        return Err(AppError::new(format!("检查 {path} 是否存在失败")));
+    }
+    let text = payload.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = text.split_whitespace();
+    let size = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let modified = parts.next().and_then(|v| v.parse().ok());
+    Ok(Some((size, modified)))
+}
+
 const FIND_FMT: &str = r"%f\0%y\0%s\0%T@\0%m\0%u\0%g\0%l\0";
 
 fn dir_of(path: &str) -> String {
@@ -600,12 +627,17 @@ fn handle_op(ch: &mut Channel, acc: &mut Vec<u8>, op: SftpOp) -> AppResult<Value
             }
             Ok(json!({ "path": path, "content": text, "size": data.len() }))
         }
-        SftpOp::Write(path, data) => {
+        SftpOp::Write(path, data, overwrite) => {
             if data.len() > FILE_MAX {
                 return Err(AppError::new(format!(
                     "文件超过 {} MB，提权模式不支持写入这么大的文件",
                     FILE_MAX / 1024 / 1024
                 )));
+            }
+            if !overwrite {
+                if let Some((size, modified)) = remote_probe(ch, acc, &path)? {
+                    return Err(exists_error("remote", &path, size, modified));
+                }
             }
             let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
             let body = format!(
@@ -621,13 +653,18 @@ fn handle_op(ch: &mut Channel, acc: &mut Vec<u8>, op: SftpOp) -> AppResult<Value
             }
             Ok(json!({ "path": path, "bytes": data.len() }))
         }
-        SftpOp::Upload(local, remote) => {
+        SftpOp::Upload(local, remote, overwrite) => {
             let data = std::fs::read(&local)?;
             if data.len() > TRANSFER_MAX {
                 return Err(AppError::new(format!(
                     "上传超过 {} MB，请切回普通模式（SFTP 支持大文件）",
                     TRANSFER_MAX / 1024 / 1024
                 )));
+            }
+            if !overwrite {
+                if let Some((size, modified)) = remote_probe(ch, acc, &remote)? {
+                    return Err(exists_error("remote", &remote, size, modified));
+                }
             }
             let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
             let body = format!(
@@ -643,7 +680,12 @@ fn handle_op(ch: &mut Channel, acc: &mut Vec<u8>, op: SftpOp) -> AppResult<Value
             }
             Ok(json!({ "remote": remote, "bytes": data.len() }))
         }
-        SftpOp::Download(remote, local) => {
+        SftpOp::Download(remote, local, overwrite) => {
+            if !overwrite {
+                if let Some((size, modified)) = local_meta(&local) {
+                    return Err(exists_error("local", &local, size, modified));
+                }
+            }
             let (payload, code) = run(ch, acc, &format!("base64 < {}", quote(&remote)))?;
             if code != 0 {
                 return Err(AppError::new(failure_text(

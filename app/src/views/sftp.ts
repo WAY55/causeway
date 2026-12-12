@@ -8,6 +8,7 @@ import {
   type Host,
   type SftpEntry,
 } from "../api";
+import { confirmOverwrite, parseExists } from "../overwrite";
 import { confirmDialog, errorText, escapeHtml, toast, type View } from "../ui";
 
 function parentOf(path: string): string {
@@ -116,11 +117,23 @@ export function mountSftp(root: HTMLElement, host: Host): View {
           const local = await pickPath({ defaultPath: baseName(remote) });
           if (!local) return;
           try {
-            await api.sftpDownload(host.id, remote, local);
-            toast(`已下载到 ${local}`);
+            await api.sftpDownload(host.id, remote, local, false);
           } catch (error) {
-            toast(errorText(error), true);
+            const exists = parseExists(error);
+            if (!exists) {
+              toast(errorText(error), true);
+              return;
+            }
+            const choice = await confirmOverwrite(exists, { title: "本地已存在同名文件" });
+            if (choice !== "overwrite" && choice !== "all") return;
+            try {
+              await api.sftpDownload(host.id, remote, local, true);
+            } catch (retryError) {
+              toast(errorText(retryError), true);
+              return;
+            }
           }
+          toast(`已下载到 ${local}`);
         });
       });
 
@@ -157,7 +170,8 @@ export function mountSftp(root: HTMLElement, host: Host): View {
       mask.querySelector("[data-save]")!.addEventListener("click", async () => {
         const content = mask.querySelector<HTMLTextAreaElement>("#sf-editor")!.value;
         try {
-          await api.sftpWrite(host.id, path, content);
+          // 编辑已存在的文件，覆盖是用户明确意图，直接带 overwrite
+          await api.sftpWrite(host.id, path, content, true);
           toast("已保存");
           close();
           void render(cwd);
@@ -195,13 +209,26 @@ export function mountSftp(root: HTMLElement, host: Host): View {
   root.querySelector("#sf-upload")!.addEventListener("click", async () => {
     const picked = await pickFile({ multiple: false });
     if (!picked || Array.isArray(picked)) return;
+    const remote = joinPath(cwd, baseName(picked));
     try {
-      await api.sftpUpload(host.id, picked, joinPath(cwd, baseName(picked)));
-      toast("上传完成");
-      void render(cwd);
+      await api.sftpUpload(host.id, picked, remote, false);
     } catch (error) {
-      toast(errorText(error), true);
+      const exists = parseExists(error);
+      if (!exists) {
+        toast(errorText(error), true);
+        return;
+      }
+      const choice = await confirmOverwrite(exists, { title: "远端已存在同名文件" });
+      if (choice !== "overwrite" && choice !== "all") return;
+      try {
+        await api.sftpUpload(host.id, picked, remote, true);
+      } catch (retryError) {
+        toast(errorText(retryError), true);
+        return;
+      }
     }
+    toast("上传完成");
+    void render(cwd);
   });
 
   void render(cwd);

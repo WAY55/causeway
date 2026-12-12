@@ -28,6 +28,7 @@ import {
 import { onBus } from "../bus";
 import type { AppContext } from "../context";
 import type { PaneInstance } from "../layout";
+import { confirmOverwrite, parseExists } from "../overwrite";
 import { getPrefs, updatePrefs } from "../prefs";
 import {
   closePopover,
@@ -590,12 +591,35 @@ export function createFilesPane(ctx: AppContext): PaneInstance {
     if (!host) return;
     const name = await promptText("新建文件", "", "文件名");
     if (!name?.trim()) return;
-    const ok = await withHost(() =>
-      api.filesWrite(host.id, joinPath(cwd, name.trim()), "", elevated).then(() => true),
-    );
-    if (ok) {
+    const path = joinPath(cwd, name.trim());
+
+    // 先按"不允许覆盖"写：同名文件存在时后端会拒绝，界面确认后才带 overwrite 重写。
+    // 不做静默清空——新建一个空文件却把已有内容抹掉，是这轮修掉的原始 bug。
+    try {
+      await api.filesWrite(host.id, path, "", elevated, false);
       toast("文件已创建");
       await refresh();
+      return;
+    } catch (error) {
+      const exists = parseExists(error);
+      if (!exists) {
+        toast(errorText(error), true);
+        return;
+      }
+      const choice = await confirmOverwrite(exists, {
+        title: "同名文件已存在",
+        confirmLabel: "清空该文件",
+        note: "继续会把这个文件的内容清空。若只是想改内容，请用编辑或上传。",
+      });
+      if (choice !== "overwrite") return;
+    }
+
+    try {
+      await api.filesWrite(host.id, path, "", elevated, true);
+      toast("文件已清空");
+      await refresh();
+    } catch (error) {
+      toast(errorText(error), true);
     }
   }
 
@@ -605,19 +629,44 @@ export function createFilesPane(ctx: AppContext): PaneInstance {
     const picked = await pickFile({ multiple: true, title: "选择要上传的文件" });
     const files = Array.isArray(picked) ? picked : picked ? [picked] : [];
     if (!files.length) return;
+
     let done = 0;
-    for (const file of files) {
+    let skipped = 0;
+    /** 用户在冲突框里选了「全部覆盖」：本批后面同名的文件不再逐个问 */
+    let overwriteAll = false;
+
+    for (const [index, file] of files.entries()) {
+      const remote = joinPath(cwd, baseName(file));
       try {
-        await api.filesUpload(host.id, file, joinPath(cwd, baseName(file)), elevated);
-        done += 1;
+        await api.filesUpload(host.id, file, remote, elevated, overwriteAll);
       } catch (error) {
-        toast(`${baseName(file)}：${errorText(error)}`, true);
+        const exists = parseExists(error);
+        if (!exists) {
+          toast(`${baseName(file)}：${errorText(error)}`, true);
+          continue;
+        }
+        const choice = await confirmOverwrite(exists, {
+          title: "远端已存在同名文件",
+          remaining: files.length - index - 1,
+        });
+        if (choice === "all") overwriteAll = true;
+        if (choice === "skip" || choice === null) {
+          skipped += 1;
+          continue;
+        }
+        try {
+          await api.filesUpload(host.id, file, remote, elevated, true);
+        } catch (retryError) {
+          toast(`${baseName(file)}：${errorText(retryError)}`, true);
+          continue;
+        }
       }
+      done += 1;
     }
-    if (done) {
-      toast(done === 1 ? "上传完成" : `已上传 ${done} 个文件`);
-      await refresh();
-    }
+
+    if (done) toast(done === 1 ? "上传完成" : `已上传 ${done} 个文件`);
+    if (skipped) toast(`跳过 ${skipped} 个同名文件`);
+    if (done) await refresh();
   }
 
   async function download(entry: FileEntry): Promise<void> {
@@ -625,10 +674,24 @@ export function createFilesPane(ctx: AppContext): PaneInstance {
     if (!host || entry.isDir) return;
     const target = await pickPath({ defaultPath: entry.name, title: "保存到本地" });
     if (!target) return;
-    const ok = await withHost(() =>
-      api.filesDownload(host.id, entry.path, target, elevated).then(() => true),
-    );
-    if (ok) toast(`已保存到 ${target}`);
+    try {
+      await api.filesDownload(host.id, entry.path, target, elevated, false);
+    } catch (error) {
+      const exists = parseExists(error);
+      if (!exists) {
+        toast(errorText(error), true);
+        return;
+      }
+      const choice = await confirmOverwrite(exists, { title: "本地已存在同名文件" });
+      if (choice !== "overwrite" && choice !== "all") return;
+      try {
+        await api.filesDownload(host.id, entry.path, target, elevated, true);
+      } catch (retryError) {
+        toast(errorText(retryError), true);
+        return;
+      }
+    }
+    toast(`已保存到 ${target}`);
   }
 
   async function rename(entry: FileEntry): Promise<void> {
@@ -743,7 +806,8 @@ export function createFilesPane(ctx: AppContext): PaneInstance {
       if (saveButton.disabled) return;
       saveButton.disabled = true;
       try {
-        await api.filesWrite(host.id, entry.path, area.value, elevated);
+        // 编辑已存在的文件，覆盖是用户明确意图，直接带 overwrite
+        await api.filesWrite(host.id, entry.path, area.value, elevated, true);
         toast("已保存");
         close();
         await refresh();

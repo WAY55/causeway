@@ -5,13 +5,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
 
-use crate::error::{AppError, AppResult};
+use crate::error::{exists_error, AppError, AppResult};
 use crate::model::{ExecResult, SftpEntry};
 use crate::ssh::conn::{open_session, Target};
 use crate::{log_error, log_info};
@@ -275,9 +275,13 @@ pub enum SftpOp {
     /// 登录用户家目录（`realpath(".")`），文件窗格首次定位用
     Home,
     Read(String),
-    Write(String, Vec<u8>),
-    Upload(String, String),
-    Download(String, String),
+    /// (路径, 内容, 是否允许覆盖)。`false` 时目标已存在会返回 `EXISTS_MARK` 错误，
+    /// 由界面确认后带 `true` 重试——不做静默覆盖（见 `error::exists_error`）。
+    Write(String, Vec<u8>, bool),
+    /// (本地路径, 远端路径, 是否允许覆盖)
+    Upload(String, String, bool),
+    /// (远端路径, 本地路径, 是否允许覆盖)
+    Download(String, String, bool),
     Mkdir(String),
     Remove(String, bool),
     Rename(String, String),
@@ -404,6 +408,25 @@ fn remove_recursive(sftp: &ssh2::Sftp, path: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// 远端目标已有的元数据。`stat` 失败一律当作"不存在"：真正的失败留给后面的
+/// `create` / `open` 用原始错误报出来，避免把"没权限 stat"误报成"文件不存在"。
+fn remote_meta(sftp: &ssh2::Sftp, path: &str) -> Option<(u64, Option<u64>)> {
+    sftp.stat(Path::new(path))
+        .ok()
+        .map(|st| (st.size.unwrap_or(0), st.mtime.map(|v| v as u64)))
+}
+
+/// 本地目标已有的元数据（下载前的覆盖判断用）。提权通道（`elevated.rs`）共用同一口径。
+pub(crate) fn local_meta(path: &str) -> Option<(u64, Option<u64>)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Some((meta.len(), modified))
+}
+
 fn handle_sftp(sftp: &ssh2::Sftp, op: SftpOp) -> AppResult<Value> {
     match op {
         SftpOp::List(dir) => list_dir(sftp, &dir),
@@ -418,22 +441,37 @@ fn handle_sftp(sftp: &ssh2::Sftp, op: SftpOp) -> AppResult<Value> {
             let data = read_remote(sftp, &path, 4 * 1024 * 1024)?;
             Ok(json!({ "path": path, "content": b64(&data), "size": data.len() }))
         }
-        SftpOp::Write(path, data) => {
+        SftpOp::Write(path, data, overwrite) => {
+            if !overwrite {
+                if let Some((size, modified)) = remote_meta(sftp, &path) {
+                    return Err(exists_error("remote", &path, size, modified));
+                }
+            }
             let mut file = sftp
                 .create(Path::new(&path))
                 .map_err(|e| AppError::new(format!("创建 {path} 失败: {e}")))?;
             file.write_all(&data)?;
             Ok(json!({ "path": path, "bytes": data.len() }))
         }
-        SftpOp::Upload(local, remote) => {
+        SftpOp::Upload(local, remote, overwrite) => {
             let data = fs::read(&local)?;
+            if !overwrite {
+                if let Some((size, modified)) = remote_meta(sftp, &remote) {
+                    return Err(exists_error("remote", &remote, size, modified));
+                }
+            }
             let mut file = sftp
                 .create(Path::new(&remote))
                 .map_err(|e| AppError::new(format!("创建 {remote} 失败: {e}")))?;
             file.write_all(&data)?;
             Ok(json!({ "remote": remote, "bytes": data.len() }))
         }
-        SftpOp::Download(remote, local) => {
+        SftpOp::Download(remote, local, overwrite) => {
+            if !overwrite {
+                if let Some((size, modified)) = local_meta(&local) {
+                    return Err(exists_error("local", &local, size, modified));
+                }
+            }
             let data = read_remote(sftp, &remote, 256 * 1024 * 1024)?;
             fs::write(&local, &data)?;
             Ok(json!({ "local": local, "bytes": data.len() }))

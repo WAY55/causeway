@@ -1007,9 +1007,15 @@ pub async fn sftp_write(
     host_id: String,
     path: String,
     content: String,
+    overwrite: bool,
 ) -> Result<Value, String> {
     let state = local_state(&state);
-    sftp_call(&state, &host_id, SftpOp::Write(path, content.into_bytes())).await
+    sftp_call(
+        &state,
+        &host_id,
+        SftpOp::Write(path, content.into_bytes(), overwrite),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1039,9 +1045,15 @@ pub async fn sftp_upload(
     host_id: String,
     local_path: String,
     remote_path: String,
+    overwrite: bool,
 ) -> Result<Value, String> {
     let state = local_state(&state);
-    sftp_call(&state, &host_id, SftpOp::Upload(local_path, remote_path)).await
+    sftp_call(
+        &state,
+        &host_id,
+        SftpOp::Upload(local_path, remote_path, overwrite),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1050,9 +1062,15 @@ pub async fn sftp_download(
     host_id: String,
     remote_path: String,
     local_path: String,
+    overwrite: bool,
 ) -> Result<Value, String> {
     let state = local_state(&state);
-    sftp_call(&state, &host_id, SftpOp::Download(remote_path, local_path)).await
+    sftp_call(
+        &state,
+        &host_id,
+        SftpOp::Download(remote_path, local_path, overwrite),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1135,13 +1153,14 @@ pub async fn files_write(
     path: String,
     content: String,
     elevated: bool,
+    overwrite: bool,
 ) -> Result<Value, String> {
     let state = local_state(&state);
     files_call(
         &state,
         &host_id,
         elevated,
-        SftpOp::Write(path, content.into_bytes()),
+        SftpOp::Write(path, content.into_bytes(), overwrite),
     )
     .await
 }
@@ -1200,13 +1219,14 @@ pub async fn files_upload(
     local_path: String,
     remote_path: String,
     elevated: bool,
+    overwrite: bool,
 ) -> Result<Value, String> {
     let state = local_state(&state);
     files_call(
         &state,
         &host_id,
         elevated,
-        SftpOp::Upload(local_path, remote_path),
+        SftpOp::Upload(local_path, remote_path, overwrite),
     )
     .await
 }
@@ -1218,13 +1238,14 @@ pub async fn files_download(
     remote_path: String,
     local_path: String,
     elevated: bool,
+    overwrite: bool,
 ) -> Result<Value, String> {
     let state = local_state(&state);
     files_call(
         &state,
         &host_id,
         elevated,
-        SftpOp::Download(remote_path, local_path),
+        SftpOp::Download(remote_path, local_path, overwrite),
     )
     .await
 }

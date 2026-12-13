@@ -47,6 +47,17 @@ interface TabGroup {
   sync: boolean;
 }
 
+/**
+ * 标签拖拽的落点。
+ *
+ * `merge` = 并进目标所在组（目标没有组就现建）；`insert` = 插到锚点前/后，
+ * 同时按锚点的归属决定来源是加入该组（`group` 非空）还是脱离分组（`group` 为空）。
+ */
+type DropPlan =
+  | { kind: "none" }
+  | { kind: "merge"; anchorKey: string; group: string | null }
+  | { kind: "insert"; anchorKey: string | null; before: boolean; group: string | null };
+
 type TermTab = {
   key: string;
   kind: "term";
@@ -80,10 +91,14 @@ export class Workspace {
   /** 标签分组（顺序无关，标签通过 `group` 字段归属） */
   private groups = new Map<string, TabGroup>();
   private groupSeq = 0;
-  /** 正在被拖动的标签 key（拖拽合并 / 拖出成窗口共用） */
+  /** 正在被拖动的标签 key（拖拽合并 / 调整顺序 / 拖出成窗口共用） */
   private dragKey: string | null = null;
-  /** 本轮拖拽是否已经把指针拖出了窗口：松手时据此弹成独立窗口 */
-  private dragOutside = false;
+  /** 本轮拖拽的落点计划：dragover 时算好，drop 时照着执行 */
+  private dropPlan: DropPlan = { kind: "none" };
+  /** 本轮拖拽是否已在标签栏内落过（drop 已处理），dragend 据此判断要不要拆窗 */
+  private dropHandled = false;
+  /** 本轮拖拽是否被 Esc 取消：取消不该被当成「拖到栏外松手」 */
+  private dragCanceled = false;
   /** 拖拽期间被推迟的重绘（重绘会重建标签 DOM，把正在拖的元素换掉） */
   private renderPending = false;
   /** 主窗口还是独立窗口：独立窗口不提供「新建会话」，但保留标签栏 */
@@ -526,9 +541,9 @@ export class Workspace {
    * 事件交接，而是主窗口自己调后端建窗，再把会话交出去。
    */
   private bindTabDrag(): void {
-    const strip = this.tabsEl;
+    const bar = this.tabbarEl;
 
-    strip.addEventListener("dragstart", (event) => {
+    bar.addEventListener("dragstart", (event) => {
       const node = (event.target as HTMLElement).closest<HTMLElement>("[data-tab]");
       const key = node?.dataset.tab;
       if (!node || !key) return;
@@ -539,96 +554,164 @@ export class Workspace {
         return;
       }
       this.dragKey = key;
-      this.dragOutside = false;
+      this.dropPlan = { kind: "none" };
+      this.dropHandled = false;
+      this.dragCanceled = false;
       node.classList.add("is-dragging");
       event.dataTransfer?.setData("text/plain", key);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
     });
 
-    strip.addEventListener("dragover", (event) => {
+    // 指针还在标签栏上就一律接下这次拖放：这样「栏内松手」一定能收到 drop，
+    // 而栏外（终端区 / 窗口外）收不到 —— 只有那边松手才拆成独立窗口。
+    bar.addEventListener("dragover", (event) => {
       if (!this.dragKey) return;
-      // 还能收到 dragover 就说明指针仍在窗口内
-      this.dragOutside = false;
-      const target = (event.target as HTMLElement).closest<HTMLElement>("[data-tab]");
-      const key = target?.dataset.tab;
-      const ok = Boolean(key && key !== this.dragKey);
-      this.markDropTarget(ok ? target : null);
-      if (ok) {
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-      }
-    });
-
-    strip.addEventListener("drop", (event) => {
-      const source = this.dragKey;
-      const target = (event.target as HTMLElement).closest<HTMLElement>("[data-tab]");
-      const targetKey = target?.dataset.tab;
-      this.clearDragUi();
-      if (!source || !targetKey || targetKey === source) return;
       event.preventDefault();
-      this.mergeTabInto(source, targetKey);
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      this.dropPlan = this.planDrop(event.clientX);
+      this.paintDropPlan(this.dropPlan);
     });
 
-    strip.addEventListener("dragend", () => {
+    bar.addEventListener("dragleave", (event) => {
+      if (!this.dragKey) return;
+      // 在标签栏内部元素之间移动也会发 dragleave，只有真的离开标签栏才清提示
+      const to = event.relatedTarget as Node | null;
+      if (to && bar.contains(to)) return;
+      this.paintDropPlan({ kind: "none" });
+    });
+
+    bar.addEventListener("drop", (event) => {
       const source = this.dragKey;
-      // 「拖出窗口」先看窗口级的拖离信号：拖拽期间指针离开 webview 时
-      // document 会收到 relatedTarget 为空的 dragleave。
-      const outside = this.dragOutside;
+      event.preventDefault();
+      this.dropHandled = true;
+      const plan = this.dropPlan;
       this.clearDragUi();
-      if (!source || this.mode !== "main") return;
-      if (outside) {
-        void this.detachKey(source);
-        return;
-      }
-      // WebView2 里拖到窗口外松手经常没有 dragleave（尤其指针直接从窗口边缘滑出去），
-      // 标记不一定置得上。松手后问一次系统光标位置，比拿 dragend 坐标猜靠谱。
-      void api
-        .cursorOutsideMain()
-        .then((out) => {
-          if (out) void this.detachKey(source);
-        })
-        .catch(() => undefined);
+      if (!source) return;
+      this.applyDrop(source, plan);
     });
 
-    // 窗口级进出：进窗口（任意位置的 dragover）→ 重置；离开文档 → 标记拖出
-    const onDragOver = (event: DragEvent) => {
-      if (!this.dragKey) return;
-      this.dragOutside = false;
-      const target = event.target as HTMLElement;
-      if (!target.closest?.("[data-tab]")) this.markDropTarget(null);
+    bar.addEventListener("dragend", () => {
+      const source = this.dragKey;
+      const handled = this.dropHandled;
+      const canceled = this.dragCanceled;
+      this.clearDragUi();
+      if (!source || handled || canceled) return;
+      // 剩下这一种：拖到标签栏以外松手，拆成独立窗口
+      if (this.mode === "main") void this.detachKey(source);
+    });
+
+    // Esc 取消拖拽时浏览器同样会发 dragend，用这个标记把它和「栏外松手」分开
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (this.dragKey && event.key === "Escape") this.dragCanceled = true;
     };
-    const onDragLeave = (event: DragEvent) => {
-      if (!this.dragKey) return;
-      if (!event.relatedTarget) this.dragOutside = true;
-    };
-    // 兜底：某些情况下标签上的 dragend 可能收不到（拖拽中途 DOM 被换掉等），
-    // 这里只管把状态清掉，真正的拆窗判定已经在 strip 的 dragend 里做完了
-    const onDocDragEnd = () => {
-      if (this.dragKey) this.clearDragUi();
-    };
-    document.addEventListener("dragover", onDragOver, true);
-    document.addEventListener("dragleave", onDragLeave, true);
-    document.addEventListener("dragend", onDocDragEnd);
-    this.docListeners.push(
-      () => document.removeEventListener("dragover", onDragOver, true),
-      () => document.removeEventListener("dragleave", onDragLeave, true),
-      () => document.removeEventListener("dragend", onDocDragEnd),
-    );
+    document.addEventListener("keydown", onKeyDown, true);
+    this.docListeners.push(() => document.removeEventListener("keydown", onKeyDown, true));
   }
 
-  private markDropTarget(node: HTMLElement | null): void {
-    this.tabsEl.querySelectorAll(".is-drop-target").forEach((el) => {
-      if (el !== node) el.classList.remove("is-drop-target");
-    });
-    node?.classList.add("is-drop-target");
+  /**
+   * 按指针横坐标算落点。
+   *
+   * 标签中央 30%–70% 是「合并带」，两侧是「插入带」：标签本身不宽，
+   * 边缘留 30% 已经够瞄准，再窄就不好点了。
+   */
+  private planDrop(x: number): DropPlan {
+    const nodes = [...this.tabsEl.querySelectorAll<HTMLElement>("[data-tab]")];
+    const items = nodes.map((node) => ({
+      key: node.dataset.tab ?? "",
+      rect: node.getBoundingClientRect(),
+    }));
+    if (!items.length) return { kind: "none" };
+
+    const hit = items.find((item) => x >= item.rect.left && x <= item.rect.right);
+    if (hit) {
+      if (hit.key === this.dragKey) return { kind: "none" };
+      const tab = this.findTab(hit.key);
+      // 工具标签不进组，也不接受合并
+      if (!tab || tab.kind !== "term") return { kind: "none" };
+      const ratio = (x - hit.rect.left) / Math.max(1, hit.rect.width);
+      if (ratio > 0.3 && ratio < 0.7) {
+        return { kind: "merge", anchorKey: hit.key, group: tab.group ?? null };
+      }
+      return {
+        kind: "insert",
+        anchorKey: hit.key,
+        before: ratio <= 0.3,
+        group: tab.group ?? null,
+      };
+    }
+
+    // 没压在标签上：贴着某个标签（组内空隙 / 2px 缝）仍然按插入算
+    let nearest: { key: string; rect: DOMRect } | null = null;
+    let distance = Number.POSITIVE_INFINITY;
+    for (const item of items) {
+      const gap =
+        x < item.rect.left ? item.rect.left - x : x > item.rect.right ? x - item.rect.right : 0;
+      if (gap < distance) {
+        distance = gap;
+        nearest = item;
+      }
+    }
+    if (nearest && distance <= 16 && nearest.key !== this.dragKey) {
+      const tab = this.findTab(nearest.key);
+      if (tab?.kind === "term") {
+        return {
+          kind: "insert",
+          anchorKey: nearest.key,
+          before: x < nearest.rect.left + nearest.rect.width / 2,
+          group: tab.group ?? null,
+        };
+      }
+    }
+    // 标签栏空白处：挪到末尾，同时脱离原来的分组
+    return { kind: "insert", anchorKey: null, before: false, group: null };
+  }
+
+  private paintDropPlan(plan: DropPlan): void {
+    const nodes = [...this.tabsEl.querySelectorAll<HTMLElement>(".tab")];
+    for (const node of nodes) {
+      node.classList.remove("is-drop-target", "is-drop-before", "is-drop-after");
+    }
+    if (plan.kind === "none") return;
+    const node = nodes.find((item) => item.dataset.tab === plan.anchorKey);
+    if (!node) return;
+    if (plan.kind === "merge") node.classList.add("is-drop-target");
+    else node.classList.add(plan.before ? "is-drop-before" : "is-drop-after");
+  }
+
+  /** 把落点变成真实操作：合并成组，或按位置插入并顺带进出分组 */
+  private applyDrop(sourceKey: string, plan: DropPlan): void {
+    if (plan.kind === "none") return;
+    const source = this.findTab(sourceKey);
+    if (!source || source.kind !== "term") return;
+
+    if (plan.kind === "merge") {
+      this.mergeTabInto(sourceKey, plan.anchorKey);
+      return;
+    }
+
+    const anchor = plan.anchorKey ? this.findTab(plan.anchorKey) : null;
+    const rest = this.tabs.filter((tab) => tab.key !== sourceKey);
+    let index = rest.length;
+    if (anchor) {
+      const at = rest.findIndex((tab) => tab.key === anchor.key);
+      if (at >= 0) index = at + (plan.before ? 0 : 1);
+    }
+    // 落在某个组员旁 = 加入那个组；落在组外或空白 = 脱离分组
+    source.group = plan.group ?? undefined;
+    rest.splice(index, 0, source);
+    this.tabs = rest;
+    this.pruneGroups();
+    this.render();
+    this.emit();
   }
 
   private clearDragUi(): void {
     this.dragKey = null;
-    this.dragOutside = false;
+    this.dropPlan = { kind: "none" };
     this.tabsEl
-      .querySelectorAll(".is-drop-target,.is-dragging")
-      .forEach((el) => el.classList.remove("is-drop-target", "is-dragging"));
+      .querySelectorAll(".is-dragging")
+      .forEach((el) => el.classList.remove("is-dragging"));
+    this.paintDropPlan({ kind: "none" });
     // 拖拽期间被推迟的重绘在这里补上（放到微任务，先让 drop/dragend 把手头的逻辑跑完）
     if (this.renderPending) {
       this.renderPending = false;
@@ -641,10 +724,18 @@ export class Workspace {
     const source = this.findTab(sourceKey);
     const target = this.findTab(targetKey);
     if (!source || !target || source.kind !== "term" || target.kind !== "term") return;
-    if (source.group && source.group === target.group) return;
+    if (source.group && source.group === target.group) {
+      this.activateKey(sourceKey);
+      return;
+    }
 
-    const existing = target.group ? this.groups.get(target.group) : undefined;
-    const gid = existing?.id ?? this.createGroup(this.groupNameFor(target));
+    let gid = target.group && this.groups.has(target.group) ? target.group : null;
+    if (!gid) {
+      gid = this.createGroup(this.groupNameFor(target));
+      // 关键：目标自己先进组，再把来源并进来。只放来源的话，组里只剩来源，
+      // 被拖上去的那个标签反而留在组外
+      this.placeInGroup(targetKey, gid);
+    }
     this.placeInGroup(sourceKey, gid);
     this.pruneGroups();
     this.activateKey(sourceKey);

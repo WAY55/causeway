@@ -5324,6 +5324,27 @@ body.is-locked .app {
   color: var(--text);
 }
 
+/* 排序落点：标签中央带是「并进组」，两侧窄带是在这里插一条线 */
+.tab.is-drop-before::before,
+.tab.is-drop-after::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.tab.is-drop-before::before {
+  left: -3px;
+}
+
+.tab.is-drop-after::after {
+  right: -3px;
+}
+
 /* 拖动独立窗口经过主窗口标签栏时的提示：跟着落点走，不挡鼠标 */
 .detach-hint {
   position: fixed;

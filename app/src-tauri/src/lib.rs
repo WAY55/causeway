@@ -147,7 +147,6 @@ pub fn run() {
             windows::detached_list,
             windows::detached_fold,
             windows::detached_hover_main,
-            windows::cursor_outside_main,
             windows::set_tabbar_hit,
             commands::exec_command,
             commands::sftp_list,

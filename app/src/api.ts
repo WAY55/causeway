@@ -406,8 +406,6 @@ export const api = {
   /** 主窗口上报标签栏矩形（CSS 像素，相对 webview 视口） */
   setTabbarHit: (x: number, y: number, width: number, height: number) =>
     invoke<void>("set_tabbar_hit", { x, y, width, height }),
-  /** 松手瞬间光标是否已在主窗口外（WebView2 里拖出窗口不一定给 dragleave，用系统光标兜底） */
-  cursorOutsideMain: () => invoke<boolean>("cursor_outside_main"),
 
   /** ZMODEM：打开本地文件准备上传 */
   zmodemOpenRead: (path: string) => invoke<ZmodemFileInfo>("zmodem_open_read", { path }),

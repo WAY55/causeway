@@ -58,12 +58,17 @@ export async function bootDetached(label: string): Promise<void> {
   // 独立窗口不能清理「残留会话」：它要接管的正是这些看起来像残留的会话
   await sessions.init({ cleanupLeftovers: false });
 
-  // 标签增删后同步归属：收回主窗口 / 直接关窗口时，后端要知道这批会话归谁
+  // 标签增删后同步归属：收回主窗口 / 直接关窗口时，后端要知道这批会话归谁。
+  //
+  // 这里必须等接管（adopt）完成后才能回写：窗口刚起来时本地一个会话都没有，
+  // 首发的这次同步会把后端刚登记好的归属**覆盖成空数组**，随后 detached_list
+  // 取回空列表 —— 独立窗口就永远是空的。这个门闩就是防这一手。
+  let ownershipReady = false;
   const syncOwnership = () => {
+    if (!ownershipReady) return;
     void api.detachedSetSessions(label, workspace.sessionIds()).catch(() => undefined);
   };
   workspace.onChange(syncOwnership);
-  syncOwnership();
 
   const statusEl = document.getElementById("detached-status")!;
   const countEl = document.getElementById("detached-count")!;
@@ -92,5 +97,16 @@ export async function bootDetached(label: string): Promise<void> {
   // 这个窗口该显示哪些会话，由主窗口建窗时登记在后端
   const record = (await api.detachedList().catch(() => [])).find((item) => item.label === label);
   const ids = record?.sessions ?? [];
-  if (ids.length) await workspace.adoptSessions(ids);
+  try {
+    if (ids.length) await workspace.adoptSessions(ids);
+    // 后端说这里该有会话，但一个都没接管上：多半是连接已经断了，
+    // 直说比留个空窗口让人猜要强
+    if (ids.length && workspace.sessionIds().length === 0) {
+      toast("接管会话失败：后端已找不到这些连接", true);
+    }
+  } finally {
+    // 接管结束（哪怕失败）才允许回写归属，避免又把登记信息冲成空
+    ownershipReady = true;
+    syncOwnership();
+  }
 }

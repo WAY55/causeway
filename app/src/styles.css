@@ -5308,7 +5308,7 @@ body.is-locked .app {
   background: var(--term-bg);
 }
 
-/* 拖拽：来源半透明；落点整块高亮（合并成组） */
+/* 拖拽：来源半透明；落点整块高亮（加入分组） */
 .tab[draggable="true"] {
   cursor: grab;
 }
@@ -5324,7 +5324,85 @@ body.is-locked .app {
   color: var(--text);
 }
 
-/* 排序落点：标签中央带是「并进组」，两侧窄带是在这里插一条线 */
+/* 中央落点 = 并入分屏：整块高亮 + 一条虚拟的第二屏分隔线，暗示「会变成两屏」 */
+.tab.is-drop-split {
+  background: var(--accent-soft) !important;
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--text);
+}
+
+.tab.is-drop-split::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 50%;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* 组整块作为落点（把标签拖到组头胶囊上） */
+.tab-group.is-drop-target {
+  box-shadow:
+    inset 0 0 0 1px var(--group-color),
+    0 0 0 2px var(--group-tint);
+}
+
+/* 折叠后的组：只剩胶囊，成员标签不再渲染 */
+.tab-group.is-collapsed {
+  align-items: center;
+  padding: 0 2px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.tab-group.is-collapsed .tab-group-head {
+  margin-bottom: 0;
+  height: 22px;
+  background: var(--group-tint);
+}
+
+.tab-group-caret {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  margin-left: -2px;
+  color: var(--text-3);
+  border-radius: 3px;
+}
+
+.tab-group-caret:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.tab-group-count {
+  min-width: 14px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--group-line);
+  color: var(--text);
+  font-size: 10px;
+  line-height: 14px;
+  text-align: center;
+}
+
+/* 后台会话有新输出：非活动标签右侧亮一颗点，切过去就熄灭 */
+.tab-new {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* 排序落点：两侧窄带是在这里插一条线 */
 .tab.is-drop-before::before,
 .tab.is-drop-after::after {
   content: "";

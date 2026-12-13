@@ -70,7 +70,8 @@ export async function bootDetached(label: string): Promise<void> {
   let ownershipReady = false;
   const syncOwnership = () => {
     if (!ownershipReady) return;
-    void api.detachedSetSessions(label, workspace.sessionIds()).catch(() => undefined);
+    // 回写的是**标签快照**：主窗口收回时才知道这里有几个标签、谁和谁分屏、在哪个组
+    void api.detachedSetSessions(label, workspace.tabSpecs()).catch(() => undefined);
   };
   workspace.onChange(syncOwnership);
 
@@ -96,10 +97,10 @@ export async function bootDetached(label: string): Promise<void> {
     void api.detachedFold(label).catch((error) => toast(errorText(error), true));
   });
 
-  // 别的窗口（主窗口或另一个独立窗口）把会话拖进来松手：归属已在后端改好，
-  // 这里只负责重建终端；重建后 ownershipReady 的回写会把归属同步一致
-  await onSessionsIncoming(({ sessions: ids }) => {
-    void workspace.adoptSessions(ids);
+  // 别的窗口（主窗口或另一个独立窗口）把标签拖进来松手：归属已在后端改好，
+  // 这里只负责按快照重建终端；重建后 ownershipReady 的回写会把归属同步一致
+  await onSessionsIncoming(({ tabs }) => {
+    void workspace.adoptSessions(tabs);
   }).catch(() => undefined);
 
   // 光标压在这个窗口上时亮起「松手就放到这里」
@@ -107,14 +108,14 @@ export async function bootDetached(label: string): Promise<void> {
 
   window.addEventListener("resize", () => workspace.refitActive());
 
-  // 这个窗口该显示哪些会话，由主窗口建窗时登记在后端
+  // 这个窗口该显示哪些标签，由源窗口建窗 / 移交时登记在后端
   const record = (await api.detachedList().catch(() => [])).find((item) => item.label === label);
-  const ids = record?.sessions ?? [];
+  const tabs = record?.tabs ?? [];
   try {
-    if (ids.length) await workspace.adoptSessions(ids);
+    if (tabs.length) await workspace.adoptSessions(tabs);
     // 后端说这里该有会话，但一个都没接管上：多半是连接已经断了，
     // 直说比留个空窗口让人猜要强
-    if (ids.length && workspace.sessionIds().length === 0) {
+    if (tabs.length && workspace.sessionIds().length === 0) {
       toast("接管会话失败：后端已找不到这些连接", true);
     }
   } finally {

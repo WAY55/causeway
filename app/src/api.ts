@@ -184,10 +184,27 @@ export interface SessionInfo {
   message: string;
 }
 
-/** 一个独立窗口，以及它当前显示的会话 */
+/**
+ * 一个标签的搬运快照。
+ *
+ * 跨窗口搬会话时不能只搬 id 数组：那样目标窗口只会「一会话一标签」，
+ * 分屏结构与分组名全丢。所以按标签为单位搬运，`sessions` 的顺序就是
+ * 主屏 / 第二屏的顺序。
+ */
+export interface TabSpec {
+  sessions: string[];
+  /** row = 左右并排，column = 上下堆叠 */
+  split?: "row" | "column" | string;
+  /** 分组名（分组 id 只在各自窗口里有效，跨窗口只认名字） */
+  group?: string | null;
+  /** 该分组是否开着命令同步 */
+  sync?: boolean;
+}
+
+/** 一个独立窗口，以及它当前显示的标签 */
 export interface DetachedView {
   label: string;
-  sessions: string[];
+  tabs: TabSpec[];
 }
 
 export type HistorySource = "terminal" | "exec" | "snippet" | "mcp";
@@ -396,11 +413,11 @@ export const api = {
    * 标签拖出成真窗口：后端建窗并记住该窗口持有哪些会话；
    * 拖回主窗口时用 fold 把归属交回来，窗口随之关闭（会话不断）。
    */
-  detachedOpen: (sessionIds: string[]) => invoke<string>("detached_open", { sessionIds }),
-  detachedSetSessions: (label: string, sessionIds: string[]) =>
-    invoke<void>("detached_set_sessions", { label, sessionIds }),
+  detachedOpen: (tabs: TabSpec[]) => invoke<string>("detached_open", { tabs }),
+  detachedSetSessions: (label: string, tabs: TabSpec[]) =>
+    invoke<void>("detached_set_sessions", { label, tabs }),
   detachedList: () => invoke<DetachedView[]>("detached_list"),
-  detachedFold: (label: string) => invoke<string[]>("detached_fold", { label }),
+  detachedFold: (label: string) => invoke<TabSpec[]>("detached_fold", { label }),
   /** 光标是否正落在主窗口标签栏上（拖动独立窗口时的落点提示） */
   detachedHoverMain: (label?: string) => invoke<boolean>("detached_hover_main", { label: label ?? null }),
   /** 主窗口上报标签栏矩形（CSS 像素，相对 webview 视口） */
@@ -418,9 +435,9 @@ export const api = {
   dragOver: () => invoke<boolean>("drag_over"),
   /** 松手瞬间光标下的另一个窗口（null = 没有别的窗口） */
   cursorWindow: () => invoke<string | null>("cursor_window"),
-  /** 把会话移交给另一个窗口（main 或 detached-N） */
-  sessionsMove: (sessionIds: string[], target: string) =>
-    invoke<void>("sessions_move", { sessionIds, target }),
+  /** 把标签移交给另一个窗口（main 或 detached-N） */
+  sessionsMove: (tabs: TabSpec[], target: string) =>
+    invoke<void>("sessions_move", { tabs, target }),
 
   /** ZMODEM：打开本地文件准备上传 */
   zmodemOpenRead: (path: string) => invoke<ZmodemFileInfo>("zmodem_open_read", { path }),
@@ -585,11 +602,11 @@ export function onDetachedMoving(handler: (label: string) => void): Promise<Unli
   return listen<{ label: string }>("detached:moving", (event) => handler(event.payload.label));
 }
 
-/** 独立窗口的会话已交回主窗口（窗口正在关闭），主窗口负责重建标签 */
+/** 独立窗口的会话已交回主窗口（窗口正在关闭），主窗口负责按快照重建标签 */
 export function onDetachedFolded(
-  handler: (payload: { label: string; sessions: string[] }) => void,
+  handler: (payload: { label: string; tabs: TabSpec[] }) => void,
 ): Promise<UnlistenFn> {
-  return listen<{ label: string; sessions: string[] }>("detached:folded", (event) =>
+  return listen<{ label: string; tabs: TabSpec[] }>("detached:folded", (event) =>
     handler(event.payload),
   );
 }
@@ -603,11 +620,11 @@ export function onSessionsDrag(
   );
 }
 
-/** 别的窗口把会话交过来了：本窗口负责重建这些终端 */
+/** 别的窗口把标签交过来了：本窗口按快照重建终端与分屏 */
 export function onSessionsIncoming(
-  handler: (payload: { from: string; sessions: string[] }) => void,
+  handler: (payload: { from: string; tabs: TabSpec[] }) => void,
 ): Promise<UnlistenFn> {
-  return listen<{ from: string; sessions: string[] }>("sessions:incoming", (event) =>
+  return listen<{ from: string; tabs: TabSpec[] }>("sessions:incoming", (event) =>
     handler(event.payload),
   );
 }

@@ -133,6 +133,8 @@ export class Sessions {
   private pasteQuiet = new Set<string>();
   /** 正在走重连流程的会话：连按回车不能开出两条连接 */
   private reconnecting = new Set<string>();
+  /** 后台会话有新输出、用户还没切回去（标签栏的「有新内容」亮点） */
+  private unread = new Set<string>();
 
   /**
    * 断线终端里按回车时的重连入口，由 main 注入（它才知道主机列表与口令询问）。
@@ -159,6 +161,11 @@ export class Sessions {
         if (entry.replaying) {
           entry.pending.push(bytes);
           return;
+        }
+        // 后台会话收到了新输出：只在这一刻发一次通知，别按字节刷标签栏
+        if (sessionId !== this.activeId && !this.unread.has(sessionId)) {
+          this.unread.add(sessionId);
+          this.emit();
         }
         // 先过 ZMODEM 探测器：普通输出它会原样交回（to_terminal），
         // 远端 rz / sz 的握手帧则被它吃掉，不会在屏幕上刷乱码
@@ -280,7 +287,7 @@ export class Sessions {
       hostId: host.id,
       hostName: host.name,
       address: `${host.username}@${host.host}:${host.port}`,
-      title: host.name,
+      title: this.uniqueTitle(host.name),
       kind: "shell",
       status: "connecting",
       since: new Date().toISOString(),
@@ -292,6 +299,20 @@ export class Sessions {
     this.setActive(id);
     this.emit();
     return id;
+  }
+
+  /**
+   * 同一台主机开多个会话时自动加序号：默认标题全是主机名的话，
+   * 标签栏里会出现一排无法区分的同名标签。
+   */
+  private uniqueTitle(base: string): string {
+    const used = new Set(
+      [...this.records.values()].filter((info) => info.hostName === base).map((info) => info.title),
+    );
+    if (!used.has(base)) return base;
+    let n = 2;
+    while (used.has(`${base} · ${n}`)) n += 1;
+    return `${base} · ${n}`;
   }
 
   /**
@@ -415,6 +436,22 @@ export class Sessions {
     return true;
   }
 
+  /** 某个会话是否有「用户还没看过」的新输出 */
+  hasUnread(id: string): boolean {
+    return this.unread.has(id);
+  }
+
+  /** 把某个会话标回已读（切到它、或切到它所在的标签时调用） */
+  clearUnread(id: string): void {
+    if (this.unread.delete(id)) this.emit();
+  }
+
+  clearUnreadMany(ids: string[]): void {
+    let changed = false;
+    for (const id of ids) if (this.unread.delete(id)) changed = true;
+    if (changed) this.emit();
+  }
+
   /** 当前挂在本地终端池里的会话 id（独立窗口同步归属用） */
   sessionIds(): string[] {
     return [...this.order];
@@ -431,6 +468,7 @@ export class Sessions {
     this.terms.delete(id);
     this.records.delete(id);
     this.pasteQuiet.delete(id);
+    this.unread.delete(id);
     this.order = this.order.filter((item) => item !== id);
     if (this.activeId === id) {
       this.activeId = this.order[Math.min(index, this.order.length - 1)] ?? null;
@@ -660,6 +698,7 @@ export class Sessions {
 
   private setActive(id: string | null): void {
     this.activeId = id;
+    if (id) this.unread.delete(id);
     this.syncActiveDom();
     if (!id) return;
     window.requestAnimationFrame(() => {

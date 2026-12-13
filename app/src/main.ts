@@ -462,10 +462,10 @@ let openMenu: MenuId | null = null;
 
 function sessionEntries(): MenuEntry[] {
   const active = workspace.activeTab();
-  const focusedId = workspace.activeSessionId();
-  const record = focusedId ? sessions.get(focusedId) : undefined;
   const canSplit = workspace.canSplitActive();
   const split = workspace.isSplitActive();
+  // 分屏时只要有一屏断开就该能重连，不能只看聚焦的那一屏
+  const reconnectable = workspace.hasClosedSession();
   return [
     {
       kind: "item",
@@ -512,7 +512,7 @@ function sessionEntries(): MenuEntry[] {
       kind: "item",
       label: "重新连接",
       icon: "refresh",
-      disabled: record?.status !== "closed",
+      disabled: !reconnectable,
       run: () => void workspace.reconnectActive(),
     },
     {
@@ -1174,13 +1174,13 @@ async function boot(): Promise<void> {
       })();
     });
 
-    await onDetachedFolded(({ sessions: ids }) => {
-      void workspace.adoptSessions(ids);
+    await onDetachedFolded(({ tabs }) => {
+      void workspace.adoptSessions(tabs);
     });
 
-    // 独立窗口把会话拖到主窗口上松手：归属已由后端交过来，这里重建终端
-    await onSessionsIncoming(({ sessions: ids }) => {
-      void workspace.adoptSessions(ids);
+    // 独立窗口把标签拖到主窗口上松手：归属已由后端交过来，这里按快照重建标签
+    await onSessionsIncoming(({ tabs }) => {
+      void workspace.adoptSessions(tabs);
     });
 
     window.setInterval(() => {

@@ -11,12 +11,23 @@
 
 import type { SearchAddon } from "@xterm/addon-search";
 
-import { api, closeSelfWindow, type Host } from "./api";
+import { api, closeSelfWindow, type Host, type TabSpec } from "./api";
 import { onBus } from "./bus";
 import { getPrefs } from "./prefs";
 import type { Sessions } from "./sessions";
 import { findDecorations, resolveTheme } from "./theme";
-import { closePopover, errorText, escapeHtml, icon, isPopoverOpen, popover, promptText, toast, type View } from "./ui";
+import {
+  closePopover,
+  dialog,
+  errorText,
+  escapeHtml,
+  icon,
+  isPopoverOpen,
+  popover,
+  promptText,
+  toast,
+  type View,
+} from "./ui";
 import { mountCommand } from "./views/command";
 import { mountSettings } from "./views/settings";
 import { mountSftp } from "./views/sftp";
@@ -45,17 +56,21 @@ interface TabGroup {
   /** 0–5，对应 styles.css 里的组色板 */
   color: number;
   sync: boolean;
+  /** 折叠成一个胶囊：标签多时用来降噪 */
+  collapsed: boolean;
 }
 
 /**
  * 标签拖拽的落点。
  *
- * `merge` = 并进目标所在组（目标没有组就现建）；`insert` = 插到锚点前/后，
- * 同时按锚点的归属决定来源是加入该组（`group` 非空）还是脱离分组（`group` 为空）。
+ *   · `split`  —— 落在终端标签中央：把来源并入目标标签的第二屏（并排分屏）；
+ *   · `group`  —— 落在组头胶囊上（或按住 Shift 拖到标签中央）：加入该分组；
+ *   · `insert` —— 落在标签左右边缘：调整顺序，同时按锚点归属进出分组。
  */
 type DropPlan =
   | { kind: "none" }
-  | { kind: "merge"; anchorKey: string; group: string | null }
+  | { kind: "split"; anchorKey: string }
+  | { kind: "group"; groupId: string | null; anchorKey: string | null }
   | { kind: "insert"; anchorKey: string | null; before: boolean; group: string | null };
 
 type TermTab = {
@@ -85,6 +100,12 @@ export class Workspace {
   private lastActiveSession: string | null = null;
   /** 关闭某一分屏期间不要因为活动会话变化把标签页拽走 */
   private closingPane = false;
+  /**
+   * 正在按快照重建标签（拆窗失败回滚 / 跨窗口收编）。
+   * 这期间会话记录会先于标签出现，`syncWithSessions` 的「补挂孤儿会话」
+   * 必须让路，否则会先建出一堆单会话标签，再被真正的分屏标签覆盖。
+   */
+  private adopting = 0;
   /** 每个终端标签的分屏容器 */
   private termViews = new Map<string, HTMLElement>();
 
@@ -194,6 +215,12 @@ export class Workspace {
 
     this.tabsEl.addEventListener("click", (event) => {
       const target = event.target as HTMLElement;
+      // 组头里的小三角只负责折叠/展开，不再弹组菜单
+      const caret = target.closest<HTMLElement>("[data-group-toggle]");
+      if (caret?.dataset.groupToggle) {
+        this.toggleGroupCollapsed(caret.dataset.groupToggle);
+        return;
+      }
       const groupHead = target.closest<HTMLElement>("[data-group-head]");
       if (groupHead?.dataset.groupHead) {
         this.openGroupMenu(groupHead.dataset.groupHead, groupHead);
@@ -332,7 +359,14 @@ export class Workspace {
       // 分屏标签：回到「上次聚焦的那一半」，没有就取主屏
       const focused = this.sessions.activeSessionId();
       const target = focused && tab.sessionIds.includes(focused) ? focused : tab.sessionIds[0];
+      // 整块标签都算「看过了」：分屏的另一半有新输出也一并清掉
+      this.sessions.clearUnreadMany(tab.sessionIds);
       this.sessions.activate(target);
+    }
+    // 折叠的组里点进来一个标签：组自动展开，否则活动标签会被藏起来
+    if (tab.group) {
+      const group = this.groups.get(tab.group);
+      if (group?.collapsed) group.collapsed = false;
     }
     this.render();
     this.mountActiveTab();
@@ -356,11 +390,14 @@ export class Workspace {
     this.render();
 
     if (tab.kind === "term") {
+      // 关闭期间会话还活在后端（await 中途），孤儿兜底不能把它补回标签
+      this.park(tab.sessionIds);
       this.closingPane = true;
       try {
         for (const sessionId of [...tab.sessionIds]) await this.sessions.close(sessionId);
       } finally {
         this.closingPane = false;
+        this.unpark(tab.sessionIds);
       }
     }
 
@@ -401,6 +438,13 @@ export class Workspace {
   isSplitActive(): boolean {
     const tab = this.activeTab();
     return Boolean(tab && tab.kind === "term" && tab.sessionIds.length > 1);
+  }
+
+  /** 菜单用：当前标签里是否有断开的会话（分屏时任一屏断开都算） */
+  hasClosedSession(): boolean {
+    const tab = this.activeTab();
+    if (!tab || tab.kind !== "term") return false;
+    return tab.sessionIds.some((id) => this.sessions.get(id)?.status === "closed");
   }
 
   /**
@@ -449,11 +493,13 @@ export class Workspace {
       await this.closeKey(tabKey);
       return;
     }
+    this.park([sessionId]);
     this.closingPane = true;
     try {
       await this.sessions.close(sessionId);
     } finally {
       this.closingPane = false;
+      this.unpark([sessionId]);
     }
     const still = this.findTab(tabKey);
     if (still?.kind === "term") {
@@ -478,15 +524,53 @@ export class Workspace {
   }
 
   async closeAll(): Promise<void> {
-    for (const tab of [...this.tabs]) await this.closeKey(tab.key);
+    if (!this.tabs.length) return;
+    const keys = this.tabs.map((tab) => tab.key);
+    if (!(await this.confirmCloseMany("关闭全部标签", keys, "全部关闭"))) return;
+    for (const key of keys) await this.closeKey(key);
   }
 
   /** 关掉除 keep 之外的标签（右键菜单用） */
   async closeOthers(keep: string): Promise<void> {
-    for (const tab of [...this.tabs]) {
-      if (tab.key !== keep) await this.closeKey(tab.key);
+    const keys = this.tabs.filter((tab) => tab.key !== keep).map((tab) => tab.key);
+    if (!keys.length) {
+      this.activateKey(keep);
+      return;
     }
+    if (!(await this.confirmCloseMany("关闭其它标签", keys, "关闭其它"))) return;
+    for (const key of keys) await this.closeKey(key);
     this.activateKey(keep);
+  }
+
+  /**
+   * 批量关闭前算一份「将要失去什么」：会话数 + 前几个标签名。
+   * 关掉标签 = 断开远端连接，正在跑的命令会被中断，这一步必须让人看见。
+   */
+  private closeTargets(keys: string[]): { sessions: number; names: string[] } {
+    const wanted = new Set(keys);
+    let sessions = 0;
+    const names: string[] = [];
+    for (const tab of this.tabs) {
+      if (!wanted.has(tab.key)) continue;
+      if (tab.kind === "term") sessions += tab.sessionIds.length;
+      if (names.length < 3) names.push(this.tabMeta(tab).title);
+    }
+    return { sessions, names };
+  }
+
+  /** 批量关闭确认；只关工具页（不含任何会话）时不打扰 */
+  private async confirmCloseMany(title: string, keys: string[], confirmLabel: string): Promise<boolean> {
+    const { sessions, names } = this.closeTargets(keys);
+    if (!sessions) return true;
+    const extra = keys.length > names.length ? `<br />…等 ${keys.length} 个标签` : "";
+    const result = await dialog({
+      title,
+      body: `将断开 <b>${sessions}</b> 个会话的远端连接，正在运行的命令会被中断：<br />· ${names
+        .map((name) => escapeHtml(name))
+        .join("<br />· ")}${extra}`,
+      actions: [{ label: "取消" }, { label: confirmLabel, primary: true, danger: true }],
+    });
+    return Boolean(result && result.action === confirmLabel);
   }
 
   private async renameKey(key: string): Promise<void> {
@@ -501,33 +585,22 @@ export class Workspace {
     if (title) await this.sessions.rename(sessionId, title);
   }
 
-  /** 已断开的会话：关掉旧标签，按同一主机重开一个。 */
+  /**
+   * 重新连接：**原地**复用同一个会话 id 与终端实例。
+   *
+   * 这里必须和终端里按回车走同一条路径（`Sessions.reconnect`）。早先是
+   * 「关旧标签再按主机重开」，结果是标签跳到末尾、分组丢失、滚动缓冲清空 ——
+   * 用户看到的是「重连把会话弄丢了」。分屏时把断开的屏逐块接回来，没断的不动。
+   */
   private async reconnectKey(key: string): Promise<void> {
     const tab = this.findTab(key);
     if (tab?.kind !== "term") return;
-    // 分屏时只重连「当前聚焦」的那一屏，另一屏保持不动
-    const focused = this.sessions.activeSessionId();
-    const target = focused && tab.sessionIds.includes(focused) ? focused : tab.sessionIds[0];
-    const record = this.sessions.get(target);
-    if (!record || record.status !== "closed") return;
-    const host = this.getHosts().find((item) => item.id === record.hostId);
-    if (!host) {
-      toast("主机已被删除", true);
+    const closed = tab.sessionIds.filter((id) => this.sessions.get(id)?.status === "closed");
+    if (!closed.length) {
+      toast("这个标签里的会话都还连着，不需要重连");
       return;
     }
-    if (tab.sessionIds.length > 1) {
-      const freshId = await this.onCreateSessionFor?.(host.id);
-      // null：用户取消了口令输入（主机被删的情况 main 会自己提示），保持现状
-      if (!freshId) return;
-      tab.sessionIds = tab.sessionIds.map((id) => (id === target ? freshId : id));
-      await this.sessions.close(target);
-      this.render();
-      this.mountActiveTab();
-      this.fitActiveTab();
-      return;
-    }
-    await this.closeKey(key);
-    this.onOpenHost?.(host);
+    for (const id of closed) await this.sessions.reconnect(id);
   }
 
   /* -------------------------------------------------- 标签分组与拖拽 */
@@ -570,7 +643,7 @@ export class Workspace {
       if (!this.dragKey) return;
       event.preventDefault();
       if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-      this.dropPlan = this.planDrop(event.clientX);
+      this.dropPlan = this.planDrop(event.clientX, event.clientY, event.shiftKey);
       this.paintDropPlan(this.dropPlan);
     });
 
@@ -616,12 +689,19 @@ export class Workspace {
   }
 
   /**
-   * 按指针横坐标算落点。
+   * 按指针位置算落点。
    *
-   * 标签中央 30%–70% 是「合并带」，两侧是「插入带」：标签本身不宽，
-   * 边缘留 30% 已经够瞄准，再窄就不好点了。
+   *   · 组头胶囊 → 加入这个分组（组头是唯一「整组」的可见目标）；
+   *   · 标签中央 30%–70% → **并入分屏**（Shift 改成加入分组）；
+   *   · 标签左右边缘 30% → 插入排序。
+   *
+   * 中央带之所以默认给分屏：把 A 拖到 B 上，用户的预期是「这两个并在一起」，
+   * 而不是「给它们套一个框、视图不变」。分组仍有明确入口（组头 / Shift）。
    */
-  private planDrop(x: number): DropPlan {
+  private planDrop(x: number, y: number, shift: boolean): DropPlan {
+    const head = this.groupHeadAt(x, y);
+    if (head) return { kind: "group", groupId: head, anchorKey: null };
+
     const nodes = [...this.tabsEl.querySelectorAll<HTMLElement>("[data-tab]")];
     const items = nodes.map((node) => ({
       key: node.dataset.tab ?? "",
@@ -633,11 +713,13 @@ export class Workspace {
     if (hit) {
       if (hit.key === this.dragKey) return { kind: "none" };
       const tab = this.findTab(hit.key);
-      // 工具标签不进组，也不接受合并
+      // 工具标签既不并屏也不进组
       if (!tab || tab.kind !== "term") return { kind: "none" };
       const ratio = (x - hit.rect.left) / Math.max(1, hit.rect.width);
       if (ratio > 0.3 && ratio < 0.7) {
-        return { kind: "merge", anchorKey: hit.key, group: tab.group ?? null };
+        return shift
+          ? { kind: "group", groupId: tab.group ?? null, anchorKey: hit.key }
+          : { kind: "split", anchorKey: hit.key };
       }
       return {
         kind: "insert",
@@ -673,26 +755,59 @@ export class Workspace {
     return { kind: "insert", anchorKey: null, before: false, group: null };
   }
 
+  /** 指针是否压在某个组头胶囊上（组头不是标签，planDrop 单独判） */
+  private groupHeadAt(x: number, y: number): string | null {
+    for (const node of this.tabsEl.querySelectorAll<HTMLElement>("[data-group-head]")) {
+      const rect = node.getBoundingClientRect();
+      if (x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom) {
+        return node.dataset.groupHead || null;
+      }
+    }
+    return null;
+  }
+
   private paintDropPlan(plan: DropPlan): void {
     const nodes = [...this.tabsEl.querySelectorAll<HTMLElement>(".tab")];
     for (const node of nodes) {
-      node.classList.remove("is-drop-target", "is-drop-before", "is-drop-after");
+      node.classList.remove("is-drop-target", "is-drop-before", "is-drop-after", "is-drop-split");
     }
+    this.tabsEl
+      .querySelectorAll<HTMLElement>(".tab-group")
+      .forEach((node) => node.classList.remove("is-drop-target"));
     if (plan.kind === "none") return;
-    const node = nodes.find((item) => item.dataset.tab === plan.anchorKey);
-    if (!node) return;
-    if (plan.kind === "merge") node.classList.add("is-drop-target");
-    else node.classList.add(plan.before ? "is-drop-before" : "is-drop-after");
+
+    if (plan.kind === "split") {
+      nodes.find((item) => item.dataset.tab === plan.anchorKey)?.classList.add("is-drop-split");
+      return;
+    }
+    if (plan.kind === "group") {
+      if (plan.anchorKey) {
+        nodes.find((item) => item.dataset.tab === plan.anchorKey)?.classList.add("is-drop-target");
+      } else if (plan.groupId) {
+        this.tabsEl
+          .querySelector<HTMLElement>(`.tab-group[data-group="${plan.groupId}"]`)
+          ?.classList.add("is-drop-target");
+      }
+      return;
+    }
+    const node = plan.anchorKey
+      ? nodes.find((item) => item.dataset.tab === plan.anchorKey)
+      : undefined;
+    if (node) node.classList.add(plan.before ? "is-drop-before" : "is-drop-after");
   }
 
-  /** 把落点变成真实操作：合并成组，或按位置插入并顺带进出分组 */
+  /** 把落点变成真实操作：并入分屏 / 加入分组 / 按位置插入并顺带进出分组 */
   private applyDrop(sourceKey: string, plan: DropPlan): void {
     if (plan.kind === "none") return;
     const source = this.findTab(sourceKey);
     if (!source || source.kind !== "term") return;
 
-    if (plan.kind === "merge") {
-      this.mergeTabInto(sourceKey, plan.anchorKey);
+    if (plan.kind === "split") {
+      this.mergeIntoSplit(sourceKey, plan.anchorKey);
+      return;
+    }
+    if (plan.kind === "group") {
+      this.joinGroup(sourceKey, plan.groupId, plan.anchorKey);
       return;
     }
 
@@ -726,25 +841,136 @@ export class Workspace {
     }
   }
 
+  /** 加入已有分组；目标还没进组时现建一个并把它一起拉进来 */
+  private joinGroup(sourceKey: string, groupId: string | null, anchorKey: string | null): void {
+    const source = this.findTab(sourceKey);
+    if (!source) return;
+    if (!groupId) {
+      if (anchorKey) this.mergeTabInto(sourceKey, anchorKey);
+      return;
+    }
+    if (source.group === groupId) {
+      this.activateKey(sourceKey);
+      return;
+    }
+    this.placeInGroup(sourceKey, groupId);
+    const group = this.groups.get(groupId);
+    // 拖到折叠组的胶囊上：加进去之后要能看见结果
+    if (group?.collapsed) group.collapsed = false;
+    this.pruneGroups();
+    this.activateKey(sourceKey);
+    toast(`已合并到「${group?.name ?? "会话组"}」`);
+  }
+
+  /**
+   * 把来源标签并入目标标签的第二屏（「合并两个标签」的直觉实现）。
+   *
+   * 只搬**最后一块**会话：标签 key 取 `sessionIds[0]`，搬最后一块不会让来源的
+   * key 变化；来源搬空就整块消失，还剩一块就继续留在原位。目标已两屏时拒绝，
+   * 免得把别人的一块挤掉。
+   */
+  private mergeIntoSplit(sourceKey: string, targetKey: string): void {
+    const source = this.findTab(sourceKey);
+    const target = this.findTab(targetKey);
+    if (!source || !target || source.kind !== "term" || target.kind !== "term") return;
+    if (sourceKey === targetKey) return;
+    if (target.sessionIds.length >= 2) {
+      toast("目标标签已经分屏，拖到它的左右边缘可以调整顺序", true);
+      return;
+    }
+    const moved = source.sessionIds[source.sessionIds.length - 1];
+    if (!moved) return;
+
+    source.sessionIds = source.sessionIds.slice(0, -1);
+    target.sessionIds.push(moved);
+    if (target.sessionIds.length > 1) target.split = source.sessionIds.length ? source.split : "row";
+    if (!source.sessionIds.length) this.tabs = this.tabs.filter((tab) => tab.key !== sourceKey);
+    this.pruneGroups();
+
+    this.activeKey = targetKey;
+    // 并入的那一块直接拿到焦点：用户拖过去就是要在它上面操作
+    this.sessions.activate(moved);
+    this.render();
+    this.mountActiveTab();
+    this.fitActiveTab();
+    this.emit();
+    toast(`已并入分屏：${this.sessions.get(moved)?.title ?? "会话"} 放在第 2 屏`);
+  }
+
+  /** 改分屏方向（建好之后也能换，不用关掉重来） */
+  private setSplitDir(key: string, dir: SplitDir): void {
+    const tab = this.findTab(key);
+    if (tab?.kind !== "term" || tab.sessionIds.length < 2) return;
+    if (tab.split === dir) return;
+    tab.split = dir;
+    this.render();
+    this.fitActiveTab();
+  }
+
+  /** 交换两屏的位置（主屏 ↔ 第二屏），会话与缓冲都不动 */
+  private swapPanes(key: string): void {
+    const tab = this.findTab(key);
+    if (tab?.kind !== "term" || tab.sessionIds.length < 2) return;
+    const previousKey = tab.key;
+    tab.sessionIds = [...tab.sessionIds].reverse();
+    // 标签 key 取自 sessionIds[0]，交换后必须重新挂一次，否则按 key 找不到它
+    this.rekey(previousKey, `term:${tab.sessionIds[0]}`);
+    this.activeKey = tab.key;
+    this.sessions.activate(tab.sessionIds[0]);
+    this.render();
+    this.mountActiveTab();
+    this.fitActiveTab();
+    this.emit();
+  }
+
+  /** 标签 key 变更：活动标签、终端容器、工具页视图都要跟着改指针 */
+  private rekey(from: string, to: string): void {
+    if (from === to) return;
+    const tab = this.findTab(from);
+    if (!tab) return;
+    tab.key = to;
+    if (this.activeKey === from) this.activeKey = to;
+    if (this.viewKey === from) this.viewKey = to;
+    const view = this.termViews.get(from);
+    if (view) {
+      this.termViews.delete(from);
+      view.dataset.tabKey = to;
+      this.termViews.set(to, view);
+    }
+  }
+
   /** 把来源标签并入目标标签所在的分组；目标不在组里就现建一个 */
   private mergeTabInto(sourceKey: string, targetKey: string): void {
     const source = this.findTab(sourceKey);
     const target = this.findTab(targetKey);
     if (!source || !target || source.kind !== "term" || target.kind !== "term") return;
+    if (sourceKey === targetKey) return;
     if (source.group && source.group === target.group) {
       this.activateKey(sourceKey);
       return;
     }
 
-    let gid = target.group && this.groups.has(target.group) ? target.group : null;
-    if (!gid) {
-      gid = this.createGroup(this.groupNameFor(target));
-      // 关键：目标自己先进组，再把来源并进来。只放来源的话，组里只剩来源，
-      // 被拖上去的那个标签反而留在组外
-      this.placeInGroup(targetKey, gid);
+    if (target.group && this.groups.has(target.group)) {
+      const gid = target.group;
+      this.placeInGroup(sourceKey, gid);
+      this.pruneGroups();
+      this.activateKey(sourceKey);
+      toast(`已合并到「${this.groups.get(gid)?.name ?? "会话组"}」`);
+      return;
     }
-    this.placeInGroup(sourceKey, gid);
-    this.pruneGroups();
+
+    // 目标还没有组：在**目标原位**生成新组，而不是甩到标签栏末尾 ——
+    // 合并瞬间两个标签一起跳到最右边，用户会丢失空间记忆。
+    const gid = this.createGroup(this.groupNameFor(target));
+    target.group = gid;
+    source.group = gid;
+    const targetIndex = this.tabs.findIndex((tab) => tab.key === targetKey);
+    const before = this.tabs
+      .slice(0, Math.max(0, targetIndex))
+      .filter((tab) => tab.key !== sourceKey).length;
+    const rest = this.tabs.filter((tab) => tab.key !== sourceKey && tab.key !== targetKey);
+    rest.splice(before, 0, target, source);
+    this.tabs = rest;
     this.activateKey(sourceKey);
     toast(`已合并到「${this.groups.get(gid)?.name ?? "会话组"}」`);
   }
@@ -762,6 +988,7 @@ export class Workspace {
       name: name.trim() || "会话组",
       color: this.groups.size % GROUP_COLORS,
       sync,
+      collapsed: false,
     });
     return id;
   }
@@ -796,15 +1023,22 @@ export class Workspace {
     const group = this.groups.get(gid);
     if (!group) return;
     const members = this.tabs.filter((tab) => tab.group === gid);
-    const terminals = members.filter((tab) => tab.kind === "term").length;
+    // 同步的作用对象是**会话**，不是标签：一个两屏标签就是两个会话
+    const sessions = members.reduce(
+      (sum, tab) => sum + (tab.kind === "term" ? tab.sessionIds.length : 0),
+      0,
+    );
 
     const menu = document.createElement("div");
     menu.className = "menu";
     menu.innerHTML = `
-      <div class="menu-head">${escapeHtml(group.name)} · ${members.length} 个标签</div>
-      <button type="button" data-act="sync" ${terminals < 2 ? "disabled" : ""}>
+      <div class="menu-head">${escapeHtml(group.name)} · ${members.length} 个标签 · ${sessions} 个会话</div>
+      <button type="button" data-act="sync" ${sessions < 2 && !group.sync ? "disabled" : ""}>
         <span class="menu-row-check">${group.sync ? icon("check", 12) : ""}</span>
         ${icon("refresh", 13)} 命令同步${group.sync ? "（已开启）" : ""}
+      </button>
+      <button type="button" data-act="collapse">
+        ${icon(group.collapsed ? "down" : "right", 13)} ${group.collapsed ? "展开分组" : "折叠分组"}
       </button>
       <button type="button" data-act="rename">${icon("pencil", 13)} 重命名分组…</button>
       <div class="menu-sep"></div>
@@ -818,24 +1052,54 @@ export class Workspace {
       if (!action || node?.hasAttribute("disabled")) return;
       closePopover();
       if (action === "sync") this.toggleGroupSync(gid);
+      else if (action === "collapse") this.toggleGroupCollapsed(gid);
       else if (action === "rename") void this.renameGroup(gid);
       else if (action === "ungroup") this.ungroup(gid);
       else if (action === "close-group") void this.closeGroup(gid);
     });
   }
 
+  /** 折叠 / 展开一个分组：折叠后只留组头胶囊与数量，标签多时用来降噪 */
+  private toggleGroupCollapsed(gid: string): void {
+    const group = this.groups.get(gid);
+    if (!group) return;
+    group.collapsed = !group.collapsed;
+    // 折叠时活动标签在里面的话先切到组外，避免「当前标签被藏起来」
+    if (group.collapsed) {
+      const active = this.activeKey ? this.findTab(this.activeKey) : null;
+      if (active?.group === gid) {
+        const outside = this.tabs.find((tab) => tab.group !== gid);
+        if (outside) {
+          this.activeKey = outside.key;
+          this.render();
+          this.mountActiveTab();
+          this.fitActiveTab();
+          this.emit();
+          return;
+        }
+      }
+    }
+    this.render();
+    this.emit();
+  }
+
   private toggleGroupSync(gid: string): void {
     const group = this.groups.get(gid);
     if (!group) return;
-    const terminals = this.tabs.filter((tab) => tab.group === gid && tab.kind === "term");
-    if (!group.sync && terminals.length < 2) {
+    const sessions = this.tabs
+      .filter((tab): tab is TermTab => tab.group === gid && tab.kind === "term")
+      .reduce((sum, tab) => sum + tab.sessionIds.length, 0);
+    if (!group.sync && sessions < 2) {
       toast("组内至少要有两个会话才能开启命令同步", true);
       return;
     }
     group.sync = !group.sync;
     this.render();
     if (group.sync) {
-      toast(`「${group.name}」已开启命令同步：任一会话里按回车，命令会同时发给组内其余会话`, false);
+      toast(
+        `「${group.name}」已开启命令同步：任一会话里按回车，命令会同时发给组内其余 ${sessions - 1} 个会话`,
+        false,
+      );
     } else {
       toast(`「${group.name}」已关闭命令同步`);
     }
@@ -859,7 +1123,10 @@ export class Workspace {
   }
 
   private async closeGroup(gid: string): Promise<void> {
+    const group = this.groups.get(gid);
     const keys = this.tabs.filter((tab) => tab.group === gid).map((tab) => tab.key);
+    if (!keys.length) return;
+    if (!(await this.confirmCloseMany(`关闭「${group?.name ?? "分组"}」`, keys, "全部关闭"))) return;
     for (const key of keys) await this.closeKey(key);
   }
 
@@ -890,27 +1157,27 @@ export class Workspace {
   /* -------------------------------------------------- 独立窗口 */
 
   /**
-   * 把标签拆成独立窗口：本地终端先释放（不关会话），新窗口按同一份
-   * 后端会话重建终端并回放缓冲。建窗失败就把会话收回标签栏。
+   * 把标签拆成独立窗口：本地终端先释放（不关会话），新窗口按同一份**标签快照**
+   * 重建终端与分屏。只传会话 id 的话，一个两屏标签到了新窗口会变成两个标签，
+   * 分组也会散掉。建窗失败就按快照原样收回标签栏。
    */
   async detachKey(key: string): Promise<void> {
     const tab = this.findTab(key);
     if (!tab || tab.kind !== "term" || !tab.sessionIds.length) return;
 
-    const ids = [...tab.sessionIds];
-    const infos = ids
-      .map((id) => this.sessions.get(id))
-      .filter((info): info is NonNullable<typeof info> => Boolean(info));
-
+    const specs = this.specsOf(tab);
+    const ids = specs.flatMap((spec) => spec.sessions);
+    this.park(ids);
     this.removeTabLocally(key);
     for (const id of ids) this.sessions.release(id);
 
     try {
-      await api.detachedOpen(ids);
+      await api.detachedOpen(specs);
+      this.unpark(ids);
     } catch (error) {
       toast(`拆出独立窗口失败：${errorText(error)}`, true);
-      for (const info of infos) await this.sessions.adopt(info);
-      if (infos[0]) this.openTerminal(infos[0].id);
+      this.unpark(ids);
+      await this.adoptSessions(specs);
       return;
     }
     this.closeIfEmpty();
@@ -920,7 +1187,7 @@ export class Workspace {
    * 标签拖到标签栏以外松手。
    *
    * 关掉 OLE 拖放处理器后，拖到别的窗口上时那个窗口收不到任何 drop 事件，
-   * 只能反过来问系统光标压在谁身上：有别的 Causeway 窗口就把会话移过去，
+   * 只能反过来问系统光标压在谁身上：有别的 Causeway 窗口就把标签移过去，
    * 没有（桌面空白 / 自己窗口的终端区）就拆成新窗口。
    */
   private async settleOutsideDrop(key: string): Promise<void> {
@@ -936,30 +1203,29 @@ export class Workspace {
   /**
    * 把标签移交给另一个窗口（主窗口 ↔ 独立窗口、独立窗口之间）。
    *
-   * 和拆窗同一条路子：本地先摘标签、释放终端（会话不关），后端改归属后由目标
-   * 窗口用 `session_replay` 重建终端。失败则原地把会话接回来，不留断口。
+   * 与拆窗同一条路子，搬的是标签快照：分屏结构与分组名一起过去。
+   * 失败则原地按快照接回来，不留断口。
    */
   private async moveKeyToWindow(key: string, target: string): Promise<void> {
     const tab = this.findTab(key);
     if (!tab || tab.kind !== "term" || !tab.sessionIds.length) return;
 
-    const ids = [...tab.sessionIds];
-    const infos = ids
-      .map((id) => this.sessions.get(id))
-      .filter((info): info is NonNullable<typeof info> => Boolean(info));
-
+    const specs = this.specsOf(tab);
+    const ids = specs.flatMap((spec) => spec.sessions);
+    this.park(ids);
     this.removeTabLocally(key);
     for (const id of ids) this.sessions.release(id);
 
     try {
-      await api.sessionsMove(ids, target);
+      await api.sessionsMove(specs, target);
+      this.unpark(ids);
     } catch (error) {
       toast(`移动到另一个窗口失败：${errorText(error)}`, true);
-      for (const info of infos) await this.sessions.adopt(info);
-      if (infos[0]) this.openTerminal(infos[0].id);
+      this.unpark(ids);
+      await this.adoptSessions(specs);
       return;
     }
-    toast(target === "main" ? "会话已移到主窗口" : "会话已移到那个窗口");
+    toast(target === "main" ? "已移到主窗口" : "已移到那个窗口");
     this.closeIfEmpty();
   }
 
@@ -984,23 +1250,153 @@ export class Workspace {
   }
 
   /**
-   * 收编会话（独立窗口拖回标签栏 / 主窗口重建）。
-   * 会话在后端一直活着，这里只是重建终端；`adopt` 内含缓冲回放。
+   * 按标签快照重建（独立窗口拖回标签栏 / 建窗失败回滚 / 跨窗口移交）。
+   *
+   * 一个快照 = 一个标签：`sessions` 的顺序就是主屏与第二屏的顺序，
+   * 同名分组会按名字重建（分组 id 只在各自窗口里有效）。
    */
-  async adoptSessions(ids: string[]): Promise<void> {
-    if (!ids.length) return;
+  async adoptSessions(specs: TabSpec[]): Promise<void> {
+    const wanted = specs
+      .map((spec) => ({
+        sessions: [...new Set(spec.sessions.filter(Boolean))],
+        split: (spec.split === "column" ? "column" : "row") as SplitDir,
+        group: spec.group?.trim() || null,
+        sync: Boolean(spec.sync),
+      }))
+      .filter((spec) => spec.sessions.length);
+    if (!wanted.length) return;
+
     let list: Awaited<ReturnType<typeof api.sessionList>> = [];
     try {
       list = await api.sessionList();
     } catch {
       /* 拿不到列表就只能放弃这一批，不影响已有标签 */
     }
-    const infos = ids
-      .map((id) => list.find((info) => info.id === id))
-      .filter((info): info is NonNullable<typeof info> => Boolean(info));
-    for (const info of infos) await this.sessions.adopt(info);
-    for (const info of infos) this.openTerminal(info.id, false);
-    if (infos[0]) this.activateKey(`term:${infos[0].id}`);
+    const byId = new Map(list.map((info) => [info.id, info]));
+
+    let firstKey: string | null = null;
+    this.adopting += 1;
+    try {
+      for (const spec of wanted) {
+        const infos = spec.sessions
+          .map((id) => byId.get(id))
+          .filter((info): info is NonNullable<typeof info> => Boolean(info));
+        if (!infos.length) continue;
+
+        const owner = this.findTabBySession(infos[0].id);
+        if (owner) {
+          if (!firstKey) firstKey = owner.key;
+          continue;
+        }
+
+        for (const info of infos) await this.sessions.adopt(info);
+
+        const tab: TermTab = {
+          key: `term:${infos[0].id}`,
+          kind: "term",
+          sessionIds: infos.map((info) => info.id),
+          split: infos.length > 1 ? spec.split : "row",
+        };
+        if (spec.group) {
+          const gid = this.groupByName(spec.group) ?? this.createGroup(spec.group, spec.sync);
+          tab.group = gid;
+          const group = this.groups.get(gid);
+          if (group && spec.sync) group.sync = true;
+        }
+        this.tabs.push(tab);
+        this.unpark(tab.sessionIds);
+        if (!firstKey) firstKey = tab.key;
+      }
+    } finally {
+      this.adopting -= 1;
+    }
+
+    // 收编进来的标签可能是「同名分组不相邻」的（例如主窗口的组在中间），
+    // 压平一次，保证同组标签在数组里连续 —— 渲染按连续段聚合
+    this.compactGroups();
+    this.pruneGroups();
+    // 兜底：快照里没覆盖到的会话也别让它变成「有连接、没标签」的幽灵
+    this.attachOrphans();
+    if (firstKey && this.findTab(firstKey)) this.activateKey(firstKey);
+    else {
+      this.render();
+      this.emit();
+    }
+  }
+
+  /** 会话正在被有意移出标签（关闭中 / 搬运中）：孤儿兜底不要把它们补回来 */
+  private parked = new Set<string>();
+
+  private park(ids: string[]): void {
+    for (const id of ids) this.parked.add(id);
+  }
+
+  private unpark(ids: string[]): void {
+    for (const id of ids) this.parked.delete(id);
+  }
+
+  /**
+   * 孤儿兜底：会话记录还在、但没有任何标签挂它（搬运回滚漏挂、广播丢失）。
+   * 不补的话，状态栏与主机角标会多出一个点不开的会话，用户只能重启应用。
+   */
+  private attachOrphans(): boolean {
+    if (this.adopting) return false;
+    let added = false;
+    for (const info of this.sessions.list()) {
+      if (this.parked.has(info.id)) continue;
+      if (this.findTabBySession(info.id)) continue;
+      this.tabs.push({ key: `term:${info.id}`, kind: "term", sessionIds: [info.id], split: "row" });
+      added = true;
+    }
+    if (!added) return false;
+    this.pruneGroups();
+    this.render();
+    this.emit();
+    return true;
+  }
+
+  private groupByName(name: string): string | null {
+    for (const [id, group] of this.groups) if (group.name === name) return id;
+    return null;
+  }
+
+  /**
+   * 把同一组的标签压成连续段（保持组内相对顺序）。
+   * 渲染按「数组里连续」聚合，散开的同名组会画成两个胶囊。
+   */
+  private compactGroups(): void {
+    const out: Tab[] = [];
+    const done = new Set<string>();
+    for (const tab of this.tabs) {
+      if (!tab.group) {
+        out.push(tab);
+        continue;
+      }
+      if (done.has(tab.group)) continue;
+      done.add(tab.group);
+      for (const member of this.tabs) if (member.group === tab.group) out.push(member);
+    }
+    this.tabs = out;
+  }
+
+  /** 一个标签的搬运快照：会话顺序、分屏方向、分组名与同步开关 */
+  private specsOf(tab: TermTab): TabSpec[] {
+    const group = tab.group ? this.groups.get(tab.group) : undefined;
+    return [
+      {
+        sessions: [...tab.sessionIds],
+        split: tab.split,
+        group: group?.name ?? null,
+        sync: Boolean(group?.sync),
+      },
+    ];
+  }
+
+  /** 整个标签栏的快照（独立窗口回写归属用：后端要知道每个标签里是谁） */
+  tabSpecs(): TabSpec[] {
+    return this.tabs
+      .filter((tab): tab is TermTab => tab.kind === "term")
+      .flatMap((tab) => this.specsOf(tab));
   }
 
   /**
@@ -1024,14 +1420,20 @@ export class Workspace {
     const ordered = keys
       .map((key) => this.findTab(key))
       .filter((tab): tab is TermTab => Boolean(tab));
-    const gid = this.createGroup(name, sync);
-    this.tabs = this.tabs.filter((tab) => !keys.includes(tab.key)).concat(ordered);
+    const total = ordered.reduce((sum, tab) => sum + tab.sessionIds.length, 0);
+    // 同名组已存在就复用：重复点「打开全部连接」不该出现两个「生产」胶囊
+    const gid = this.groupByName(name) ?? this.createGroup(name);
+    const group = this.groups.get(gid);
+    // 只有 1 个会话时开同步没有对象，别在组头上显示一个假的「已同步」
+    if (group && sync && total >= 2) group.sync = true;
     for (const tab of ordered) tab.group = gid;
+    // 压平一次：新开的标签落到已有组的连续段里，而不是另起一段
+    this.compactGroups();
     this.pruneGroups();
 
     this.activateKey(keys[keys.length - 1]);
-    if (sync) {
-      toast(`已开启命令同步：「${name}」里的 ${ordered.length} 个会话将同时执行命令`, false);
+    if (group?.sync) {
+      toast(`已开启命令同步：「${group.name}」里的 ${total} 个会话将同时执行命令`, false);
     }
   }
 
@@ -1050,20 +1452,39 @@ export class Workspace {
     void api.setTabbarHit(rect.left, rect.top, rect.width, rect.height).catch(() => undefined);
   }
 
-  /** 标签右键菜单：重命名 / 重连 / 关闭这一组，替代原来的会话列表操作。 */
+  /** 标签右键菜单：重命名 / 重连 / 分屏操作 / 关闭这一组 */
   private openTabMenu(key: string, anchor: HTMLElement): void {
     const tab = this.findTab(key);
     if (!tab) return;
-    const focused = this.sessions.activeSessionId();
-    const closed = tab.kind === "term" && tab.sessionIds.some((id) => this.sessions.get(id)?.status === "closed");
+    const focusedRaw = this.sessions.activeSessionId();
+    // 只认「确实属于这个标签」的焦点会话：右键别的标签时焦点可能在别处
+    const focused =
+      tab.kind === "term" && focusedRaw && tab.sessionIds.includes(focusedRaw) ? focusedRaw : null;
+    const focusedIndex = focused && tab.kind === "term" ? tab.sessionIds.indexOf(focused) : -1;
+    // 逐屏看重连：分屏里「没聚焦的那一屏断开」也要能修，不能只认当前焦点
+    const closedPanes =
+      tab.kind === "term"
+        ? tab.sessionIds
+            .map((id, index) => ({ id, index, closed: this.sessions.get(id)?.status === "closed" }))
+            .filter((pane) => pane.closed)
+        : [];
     const splittable = tab.kind === "term" && tab.sessionIds.length < 2;
     const splitPane = tab.kind === "term" && tab.sessionIds.length > 1;
+
+    const reconnectHtml = closedPanes
+      .map(
+        (pane) =>
+          `<button type="button" data-act="reconnect" data-pane="${pane.id}">${icon("refresh", 13)} 重新连接${
+            splitPane ? `第 ${pane.index + 1} 屏` : ""
+          }</button>`,
+      )
+      .join("");
 
     const menu = document.createElement("div");
     menu.className = "menu";
     menu.innerHTML = `
       ${tab.kind === "term" ? `<button type="button" data-act="rename">${icon("pencil", 13)} 重命名</button>` : ""}
-      ${closed ? `<button type="button" data-act="reconnect">${icon("refresh", 13)} 重新连接</button>` : ""}
+      ${reconnectHtml}
       ${
         tab.kind === "term" && this.mode === "main"
           ? `<button type="button" data-act="detach">${icon("float", 13)} 在独立窗口中打开</button>`
@@ -1080,8 +1501,19 @@ export class Workspace {
              <button type="button" data-act="split-right" ${splittable ? "" : "disabled"}>${icon("dockRight", 13)} 左右分屏</button>
              <button type="button" data-act="split-down" ${splittable ? "" : "disabled"}>${icon("dockBottom", 13)} 上下分屏</button>
              ${
+               splitPane
+                 ? `<button type="button" data-act="toggle-dir">${icon(
+                     tab.split === "row" ? "dockBottom" : "dockRight",
+                     13,
+                   )} 改为${tab.split === "row" ? "上下" : "左右"}分屏</button>
+                    <button type="button" data-act="swap-panes">${icon("refresh", 13)} 交换两屏</button>`
+                 : ""
+             }
+             ${
                splitPane && focused
-                 ? `<button type="button" data-act="close-pane">${icon("close", 13)} 关闭当前分屏（1/2）</button>`
+                 ? `<button type="button" data-act="close-pane">${icon("close", 13)} 关闭当前分屏（${
+                     focusedIndex + 1
+                   }/${tab.sessionIds.length}）</button>`
                  : ""
              }`
           : ""
@@ -1091,15 +1523,17 @@ export class Workspace {
       <button type="button" data-act="close-others">${icon("layers", 13)} 关闭其它标签</button>
       <button type="button" data-act="close-all">${icon("trash", 13)} 关闭全部标签</button>`;
 
-    popover(anchor, menu, { align: "left", width: 232 });
+    popover(anchor, menu, { align: "left", width: 236 });
     menu.addEventListener("click", (event) => {
       const node = (event.target as HTMLElement).closest<HTMLElement>("[data-act]");
       const action = node?.dataset.act;
       if (!action || node?.hasAttribute("disabled")) return;
       closePopover();
       if (action === "rename") void this.renameKey(key);
-      else if (action === "reconnect") void this.reconnectKey(key);
-      else if (action === "detach") void this.detachKey(key);
+      else if (action === "reconnect") {
+        const pane = node.dataset.pane;
+        if (pane) void this.sessions.reconnect(pane);
+      } else if (action === "detach") void this.detachKey(key);
       else if (action === "ungroup-tab") {
         const live = this.findTab(key);
         if (live?.group) delete live.group;
@@ -1108,10 +1542,15 @@ export class Workspace {
         this.emit();
       } else if (action === "split-right") {
         this.activateKey(key);
-        this.splitActive("row");
+        void this.splitActive("row");
       } else if (action === "split-down") {
         this.activateKey(key);
-        this.splitActive("column");
+        void this.splitActive("column");
+      } else if (action === "toggle-dir") {
+        const live = this.findTab(key);
+        if (live?.kind === "term") this.setSplitDir(key, live.split === "row" ? "column" : "row");
+      } else if (action === "swap-panes") {
+        this.swapPanes(key);
       } else if (action === "close-pane") {
         if (focused) void this.closePane(key, focused);
       } else if (action === "close") void this.closeKey(key);
@@ -1213,6 +1652,8 @@ export class Workspace {
       const owner = this.findTabBySession(activeSession);
       if (owner && this.activeKey !== owner.key) {
         this.activeKey = owner.key;
+        // 活动标签整体算「看过了」：分屏的另一半不该继续挂未读点
+        this.sessions.clearUnreadMany(owner.sessionIds);
         this.render();
         this.mountActiveTab();
         this.emit();
@@ -1267,22 +1708,31 @@ export class Workspace {
         members.push(this.tabs[index]);
         index += 1;
       }
-      out.push(this.groupHtml(group, members));
+      // 折叠的组里如果就是当前标签，按展开渲染：不能把正在用的标签藏起来
+      const collapsed = group.collapsed && !members.some((tab) => tab.key === this.activeKey);
+      out.push(this.groupHtml(group, members, collapsed));
     }
     return out.join("");
   }
 
-  private groupHtml(group: TabGroup, members: Tab[]): string {
+  private groupHtml(group: TabGroup, members: Tab[], collapsed: boolean): string {
     const sync = group.sync
       ? `<span class="tab-group-sync" title="命令同步已开启">${icon("refresh", 10)}</span>`
       : "";
-    const title = `${group.name} · ${members.length} 个标签${group.sync ? " · 命令同步" : ""}`;
+    const title = `${group.name} · ${members.length} 个标签${group.sync ? " · 命令同步" : ""}${
+      collapsed ? "（已折叠，点击标题展开）" : ""
+    }`;
     return `
-      <div class="tab-group" data-group="${escapeHtml(group.id)}" data-color="${group.color}">
+      <div class="tab-group${collapsed ? " is-collapsed" : ""}" data-group="${escapeHtml(group.id)}" data-color="${group.color}">
         <button type="button" class="tab-group-head" data-group-head="${escapeHtml(group.id)}" title="${escapeHtml(title)}">
-          <span class="tab-group-name">${escapeHtml(group.name)}</span>${sync}
+          <span class="tab-group-caret" data-group-toggle="${escapeHtml(group.id)}" role="button" aria-label="${
+            collapsed ? "展开分组" : "折叠分组"
+          }">${icon(collapsed ? "right" : "down", 10)}</span>
+          <span class="tab-group-name">${escapeHtml(group.name)}</span>${
+            collapsed ? `<span class="tab-group-count">${members.length}</span>` : sync
+          }
         </button>
-        ${members.map((tab) => this.tabHtml(tab)).join("")}
+        ${collapsed ? "" : members.map((tab) => this.tabHtml(tab)).join("")}
       </div>`;
   }
 
@@ -1396,32 +1846,47 @@ export class Workspace {
     this.termPool.hidden = isTool;
   }
 
-  /** 标签的统一信息源：标题、状态点/工具图标、悬浮提示 */
-  private tabMeta(tab: Tab): { title: string; statusClass: string; statusTitle: string; iconHtml: string } {
+  /** 标签的统一信息源：标题、状态点/工具图标、悬浮提示、未读标记 */
+  private tabMeta(tab: Tab): {
+    title: string;
+    statusClass: string;
+    statusTitle: string;
+    iconHtml: string;
+    unread: boolean;
+  } {
     if (tab.kind === "term") {
-      const focusedId = this.sessions.activeSessionId();
-      const focusedIndex = focusedId ? tab.sessionIds.indexOf(focusedId) : -1;
-      const index = focusedIndex >= 0 ? focusedIndex : 0;
-      const primary = this.sessions.get(tab.sessionIds[0]);
-      const record = this.sessions.get(tab.sessionIds[index]) ?? primary;
+      const records = tab.sessionIds
+        .map((id) => this.sessions.get(id))
+        .filter((info): info is NonNullable<typeof info> => Boolean(info));
       const split = tab.sessionIds.length > 1;
-      const statusClass = record ? `is-${record.status}` : "is-closed";
-      const baseTitle =
-        record?.status === "open"
-          ? `已连接 · ${record.address}`
-          : record?.status === "connecting"
-            ? "连接中…"
-            : `已断开${record?.message ? `：${record.message}` : ""}`;
-      const statusTitle = split ? `${baseTitle}（第 ${index + 1}/${tab.sessionIds.length} 屏）` : baseTitle;
+      // 分屏时状态取**最严重**的那一半：有一半断了，整个标签就不该显示「已连接」
+      const severity = (status?: string) => (status === "closed" ? 3 : status === "connecting" ? 2 : 1);
+      const worst = records.length
+        ? records.reduce((a, b) => (severity(b.status) > severity(a.status) ? b : a))
+        : undefined;
+      const statusClass = worst ? `is-${worst.status}` : "is-closed";
+      const paneText = records.map((record, index) => {
+        const state =
+          record.status === "open"
+            ? `已连接 · ${record.address}`
+            : record.status === "connecting"
+              ? "连接中…"
+              : `已断开${record.message ? `：${record.message}` : ""}`;
+        return split ? `第 ${index + 1} 屏：${state}` : state;
+      });
+      const statusTitle = paneText.length ? paneText.join(" ｜ ") : "会话";
       const splitIcon = split ? icon(tab.split === "row" ? "dockRight" : "dockBottom", 11) : "";
       return {
-        // 分屏时标题带上「第几屏/共几屏」，一眼能看出这个标签里有两块终端
-        title: `${primary?.title ?? "会话"}${split ? ` · ${index + 1}/${tab.sessionIds.length}` : ""}`,
+        // 分屏标题把两屏都写出来：只显示主屏的名字时，标签看起来「只有一半」
+        title: split
+          ? records.map((record) => record.title).join(" | ")
+          : (records[0]?.title ?? "会话"),
         statusClass,
         statusTitle,
         iconHtml: `<span class="tab-dot ${statusClass}" title="${escapeHtml(statusTitle)}"></span>${
           split ? `<span class="tab-split" title="已分屏">${splitIcon}</span>` : ""
         }`,
+        unread: tab.sessionIds.some((id) => this.sessions.hasUnread(id)),
       };
     }
     if (tab.kind === "tool") {
@@ -1431,6 +1896,7 @@ export class Workspace {
         statusClass: "",
         statusTitle: "",
         iconHtml: `<span class="tab-tool">${icon(TOOL_META[tab.tool].icon, 13)}</span>`,
+        unread: false,
       };
     }
     return {
@@ -1438,6 +1904,7 @@ export class Workspace {
       statusClass: "",
       statusTitle: "",
       iconHtml: `<span class="tab-tool">${icon("gear", 13)}</span>`,
+      unread: false,
     };
   }
 
@@ -1445,13 +1912,18 @@ export class Workspace {
     const active = tab.key === this.activeKey;
     const meta = this.tabMeta(tab);
     const closed = meta.statusClass === "is-closed";
-    // 只有终端标签可拖动：拖到别的标签上合并分组，拖出窗口拆成独立窗口
+    // 只有终端标签可拖动：拖到别的标签上并屏 / 成组，拖出窗口拆成独立窗口
     const drag = tab.kind === "term" ? ` draggable="true"` : "";
+    // 活动标签不需要提示「有新内容」：用户正看着它
+    const unread = meta.unread && !active;
 
     return `
-      <div class="tab${active ? " active" : ""}${closed ? " is-closed" : ""}${tab.group ? " is-grouped" : ""}" data-tab="${escapeHtml(tab.key)}"${drag} role="tab" aria-selected="${active}" title="${escapeHtml(meta.statusTitle || meta.title)}">
+      <div class="tab${active ? " active" : ""}${closed ? " is-closed" : ""}${
+        tab.group ? " is-grouped" : ""
+      }${unread ? " has-unread" : ""}" data-tab="${escapeHtml(tab.key)}"${drag} role="tab" aria-selected="${active}" title="${escapeHtml(meta.statusTitle || meta.title)}">
         ${meta.iconHtml}
         <span class="tab-title">${escapeHtml(meta.title)}</span>
+        ${unread ? `<span class="tab-new" title="有新输出"></span>` : ""}
         <button class="tab-close" data-tab-close title="关闭">${icon("close", 11)}</button>
       </div>`;
   }

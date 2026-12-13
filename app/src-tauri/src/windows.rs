@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
@@ -41,9 +41,56 @@ struct HitRect {
     h: f64,
 }
 
+/// 搬运的单位是**标签**，不是散装会话 id。
+///
+/// 只传 id 列表的话，目标窗口只能「一会话一标签」：分屏被拆成两个标签、
+/// 分组名丢失、顺序也回不来。这里把结构与分组名一起带过去，
+/// `sessions` 的顺序就是主屏与第二屏的顺序。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSpec {
+    pub sessions: Vec<String>,
+    /// row = 左右并排，column = 上下堆叠
+    #[serde(default)]
+    pub split: Option<String>,
+    /// 分组名：分组 id 只在各自窗口里有效，跨窗口只认名字
+    #[serde(default)]
+    pub group: Option<String>,
+    /// 该分组是否开着命令同步
+    #[serde(default)]
+    pub sync: bool,
+}
+
+impl TabSpec {
+    /// 去重、丢掉空标签，顺带把空白分组名归一成「没有分组」
+    fn normalized(mut self) -> Option<TabSpec> {
+        let mut sessions: Vec<String> = Vec::new();
+        for id in self.sessions {
+            if !id.is_empty() && !sessions.contains(&id) {
+                sessions.push(id);
+            }
+        }
+        if sessions.is_empty() {
+            return None;
+        }
+        self.sessions = sessions;
+        self.split = match self.split.as_deref() {
+            Some("column") => Some("column".into()),
+            Some("row") => Some("row".into()),
+            _ => None,
+        };
+        self.group = self.group.map(|name| name.trim().to_string()).filter(|name| !name.is_empty());
+        Some(self)
+    }
+
+    fn all_sessions(&self) -> impl Iterator<Item = &String> {
+        self.sessions.iter()
+    }
+}
+
 struct Detached {
-    /// 这个窗口当前显示的会话。窗口内关标签、拖回主窗口时都会同步。
-    sessions: Vec<String>,
+    /// 这个窗口当前显示的标签。窗口内关标签、拖回主窗口时都会同步。
+    tabs: Vec<TabSpec>,
     last_move: Instant,
     /// 本轮移动是否已经上报过「停稳」
     settled: bool,
@@ -100,7 +147,7 @@ impl Default for DetachHub {
 #[serde(rename_all = "camelCase")]
 pub struct DetachedView {
     pub label: String,
-    pub sessions: Vec<String>,
+    pub tabs: Vec<TabSpec>,
 }
 
 // ---------------------------------------------------------------- 建窗
@@ -108,7 +155,7 @@ pub struct DetachedView {
 #[tauri::command]
 pub async fn detached_open(
     state: State<'_, Arc<AppState>>,
-    session_ids: Vec<String>,
+    tabs: Vec<TabSpec>,
 ) -> Result<String, String> {
     let state = state.inner().clone();
     let app = state.app.clone();
@@ -133,18 +180,13 @@ pub async fn detached_open(
         .build()
         .map_err(|e| format!("创建独立窗口失败：{e}"))?;
 
-    let mut sessions: Vec<String> = Vec::new();
-    for id in session_ids {
-        if !sessions.contains(&id) {
-            sessions.push(id);
-        }
-    }
+    let tabs: Vec<TabSpec> = tabs.into_iter().filter_map(TabSpec::normalized).collect();
     {
         let mut hub = state.detach.inner.lock().map_err(|e| e.to_string())?;
         hub.book.windows.insert(
             label.clone(),
             Detached {
-                sessions,
+                tabs,
                 last_move: Instant::now(),
                 settled: true,
             },
@@ -174,7 +216,12 @@ pub async fn detached_open(
                 hub.book
                     .windows
                     .remove(&hook_label)
-                    .map(|item| item.sessions)
+                    .map(|item| {
+                        item.tabs
+                            .iter()
+                            .flat_map(|tab| tab.all_sessions().cloned())
+                            .collect::<Vec<String>>()
+                    })
             };
             // 记录还在 = 用户直接关掉了窗口（不是被「收回主窗口」取的）。
             // 这些会话已经没有显示的地方，跟着窗口一起关掉。
@@ -274,16 +321,17 @@ fn ensure_settle_watch(app: tauri::AppHandle) {
 pub fn detached_set_sessions(
     state: State<'_, Arc<AppState>>,
     label: String,
-    session_ids: Vec<String>,
+    tabs: Vec<TabSpec>,
 ) -> Result<(), String> {
+    let tabs: Vec<TabSpec> = tabs.into_iter().filter_map(TabSpec::normalized).collect();
     let mut hub = state.detach.inner.lock().map_err(|e| e.to_string())?;
     if let Some(item) = hub.book.windows.get_mut(&label) {
-        item.sessions = session_ids;
+        item.tabs = tabs;
     }
     Ok(())
 }
 
-/// 主窗口用：当前有哪些独立窗口、各自装着哪些会话（决定要不要开始轮询）。
+/// 主窗口用：当前有哪些独立窗口、各自装着哪些标签（决定要不要开始轮询）。
 #[tauri::command]
 pub fn detached_list(state: State<'_, Arc<AppState>>) -> Vec<DetachedView> {
     let Ok(hub) = state.detach.inner.lock() else {
@@ -294,7 +342,7 @@ pub fn detached_list(state: State<'_, Arc<AppState>>) -> Vec<DetachedView> {
         .iter()
         .map(|(label, item)| DetachedView {
             label: label.clone(),
-            sessions: item.sessions.clone(),
+            tabs: item.tabs.clone(),
         })
         .collect()
 }
@@ -305,28 +353,29 @@ pub fn detached_list(state: State<'_, Arc<AppState>>) -> Vec<DetachedView> {
 /// 收编动作统一由主窗口执行（它才有标签栏）：这里直接广播 `detached:folded`，
 /// 这样「在独立窗口里点收回」和「把窗口拖到标签栏上松手」走同一条路径。
 #[tauri::command]
-pub fn detached_fold(state: State<'_, Arc<AppState>>, label: String) -> Vec<String> {
-    let ids = {
+pub fn detached_fold(state: State<'_, Arc<AppState>>, label: String) -> Vec<TabSpec> {
+    let tabs = {
         let Ok(mut hub) = state.detach.inner.lock() else {
             return Vec::new();
         };
         hub.book
             .windows
             .remove(&label)
-            .map(|item| item.sessions)
+            .map(|item| item.tabs)
             .unwrap_or_default()
     };
+    let has_sessions = tabs.iter().any(|tab| !tab.sessions.is_empty());
     if let Some(window) = state.app.get_webview_window(&label) {
         let _ = window.close();
     }
-    if !ids.is_empty() {
+    if has_sessions {
         let _ = state.app.emit_to(
             "main",
             "detached:folded",
-            json!({ "label": label, "sessions": ids }),
+            json!({ "label": label, "tabs": tabs }),
         );
     }
-    ids
+    tabs
 }
 
 // ---------------------------------------------------------------- 拖回判定
@@ -538,7 +587,7 @@ pub fn cursor_window(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> 
     window_at_cursor(&state.app, cursor, window.label())
 }
 
-/// 把一个窗口里的会话移交给另一个窗口：先改后端归属，再通知目标窗口重建终端，
+/// 把一个窗口里的标签移交给另一个窗口：先改后端归属，再通知目标窗口重建终端，
 /// 源窗口随后自己摘标签（不关会话）。
 ///
 /// 归属必须先改：独立窗口被关掉时后端会把「还登记在它名下」的会话一起杀掉，
@@ -547,17 +596,20 @@ pub fn cursor_window(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> 
 pub fn sessions_move(
     window: WebviewWindow,
     state: State<'_, Arc<AppState>>,
-    session_ids: Vec<String>,
+    tabs: Vec<TabSpec>,
     target: String,
 ) -> Result<(), String> {
     let source = window.label().to_string();
     if target == source {
         return Ok(());
     }
+    let tabs: Vec<TabSpec> = tabs.into_iter().filter_map(TabSpec::normalized).collect();
     let mut ids: Vec<String> = Vec::new();
-    for id in session_ids {
-        if !ids.contains(&id) {
-            ids.push(id);
+    for tab in &tabs {
+        for id in tab.all_sessions() {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
         }
     }
     if ids.is_empty() {
@@ -570,14 +622,18 @@ pub fn sessions_move(
             return Err("目标窗口已经关闭".into());
         }
         if let Some(item) = hub.book.windows.get_mut(&source) {
-            item.sessions.retain(|id| !ids.contains(id));
+            // 整标签搬走：把被搬的会话从来源标签里摘掉，空标签一并丢弃
+            for tab in item.tabs.iter_mut() {
+                tab.sessions.retain(|id| !ids.contains(id));
+            }
+            item.tabs.retain(|tab| !tab.sessions.is_empty());
         }
         if let Some(item) = hub.book.windows.get_mut(&target) {
-            for id in &ids {
-                if !item.sessions.contains(id) {
-                    item.sessions.push(id.clone());
-                }
+            for tab in item.tabs.iter_mut() {
+                tab.sessions.retain(|id| !ids.contains(id));
             }
+            item.tabs.retain(|tab| !tab.sessions.is_empty());
+            item.tabs.extend(tabs.clone());
         }
     }
 
@@ -590,7 +646,7 @@ pub fn sessions_move(
     let _ = state.app.emit_to(
         &target,
         "sessions:incoming",
-        json!({ "from": source, "sessions": ids }),
+        json!({ "from": source, "tabs": tabs }),
     );
     Ok(())
 }

@@ -202,6 +202,7 @@ app/
     api.ts                Tauri 命令与事件封装
     workspace.ts          标签栏、分组、拖拽拆窗 / 收编
     sessions.ts           会话池与 xterm 实例（含输出回放）
+    term-menu.ts          终端右键菜单；highlight-paint.ts 文本高亮的扫描与绘制
     views/                主机列表 / 编辑、终端、命令、SFTP、隧道、设置
   src-tauri/
     src/

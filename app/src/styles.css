@@ -904,6 +904,11 @@ body.resizing-row * {
  * 每个 slot 装一个独立会话的 xterm。xterm 实例只在创建时挂载，切标签只切
  * .is-active（display），所以后台会话的输出不会丢。
  */
+/* 查找条是真正占位的：打开时终端区域让出底部一条，当前输入行不会被盖住 */
+.stage-main.is-finding .term-pool {
+  bottom: 44px;
+}
+
 .term-view {
   position: absolute;
   inset: 0;
@@ -972,11 +977,7 @@ body.resizing-row * {
   color: var(--accent);
 }
 
-/* 查找条浮在右上角时让开位置，避免和分屏角标叠在一起 */
-.stage-main.is-finding .term-slot-head {
-  top: 42px;
-}
-
+/* 查找条在底部浮动后不再压住右上角，角标保持原位 */
 .term-slot-head .icon-btn {
   width: 18px;
   height: 18px;
@@ -1020,11 +1021,6 @@ body.resizing-row * {
   right: 88px;
 }
 
-/* 查找条浮在右上角时一起下移，和分屏角标保持同一档 */
-.stage-main.is-finding .term-prod-badge {
-  top: 40px;
-}
-
 .term-item {
   position: absolute;
   inset: 0;
@@ -1040,15 +1036,16 @@ body.resizing-row * {
   scrollbar-width: thin;
 }
 
-/* 终端内查找条：浮在右上角，不挤占终端行数 */
+/* 终端内查找条：贴着窗口底部浮着，不挤占终端行数 */
 .find-bar {
   position: absolute;
-  top: 8px;
+  bottom: 10px;
   right: 14px;
   z-index: 6;
   display: flex;
   align-items: center;
   gap: 4px;
+  max-width: calc(100% - 28px);
   padding: 4px 5px 4px 9px;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
@@ -1067,6 +1064,7 @@ body.resizing-row * {
 
 .find-bar input {
   width: 176px;
+  min-width: 72px;
   height: 24px;
   padding: 0 4px;
   border: none;
@@ -1077,6 +1075,47 @@ body.resizing-row * {
 .find-bar input:focus {
   box-shadow: none;
   background: transparent;
+}
+
+/* 三个查找开关：用固定宽度保证切换时整条不左右跳 */
+.find-toggle,
+.find-text {
+  flex: none;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.find-text {
+  font-family: inherit;
+  color: var(--text-2);
+  border-color: var(--border);
+}
+
+.find-toggle:hover,
+.find-text:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.find-toggle.is-on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.find-sep {
+  flex: none;
+  width: 1px;
+  height: 16px;
+  margin: 0 2px;
+  background: var(--border);
 }
 
 .find-count {
@@ -2525,6 +2564,42 @@ body.pane-dragging * {
   color: var(--text-3);
 }
 
+/* 右键菜单的隐形锚点：只用来告诉 popover 从哪儿展开，不参与命中测试 */
+.menu-anchor {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+/* 菜单右侧的快捷键提示 / 二级菜单箭头 */
+.menu-accel {
+  margin-left: auto;
+  padding-left: 12px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+}
+
+.menu-arrow {
+  margin-left: auto;
+  display: flex;
+  color: var(--text-3);
+}
+
+/* 标记色的小圆点：二级菜单、高亮管理列表共用 */
+.hl-dot {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.22);
+}
+
+.color-menu button {
+  gap: 8px;
+}
+
 .menu button {
   width: 100%;
   height: auto;
@@ -2800,6 +2875,141 @@ body.pane-dragging * {
 .modal-head h3 {
   flex: 1;
   margin: 0;
+}
+
+/* ---------------------------------------------------- 高亮文本管理窗口 */
+
+.hl-modal {
+  width: min(520px, 100%);
+  display: flex;
+  flex-direction: column;
+}
+
+/* 已经开着时再点一次「高亮文本」：轻微放大一下表示「就是这一扇」 */
+.hl-mask.is-front .hl-modal {
+  animation: hl-front 0.24s ease;
+}
+
+@keyframes hl-front {
+  40% {
+    transform: scale(1.015);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+  }
+  100% {
+    transform: none;
+  }
+}
+
+.hl-intro {
+  margin: -4px 0 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+
+.hl-add {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.hl-add input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  font-size: 12px;
+}
+
+.hl-colors {
+  display: flex;
+  gap: 4px;
+}
+
+.hl-swatch {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: var(--swatch);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.22);
+  transition: transform var(--dur) ease, border-color var(--dur) ease;
+}
+
+.hl-swatch:hover {
+  background: var(--swatch);
+  filter: brightness(1.08);
+}
+
+.hl-swatch.is-on {
+  border-color: var(--text);
+  transform: scale(1.1);
+}
+
+.hl-list {
+  max-height: 46vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hl-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+}
+
+.hl-row:hover {
+  background: var(--hover);
+}
+
+.hl-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.hl-count {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.hl-empty {
+  padding: 16px 8px;
+  font-size: 12px;
+  line-height: 1.8;
+  color: var(--text-3);
+}
+
+.hl-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.hl-note {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.hl-foot-actions {
+  display: flex;
+  gap: 6px;
 }
 
 /* 口令输入：右侧内嵌「显示 / 隐藏」按钮，切换不改布局宽度 */

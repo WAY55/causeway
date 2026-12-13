@@ -286,9 +286,9 @@ WebView 自带一堆浏览器行为，在桌面程序里都是噪音。`installD
   `spellcheck="false"`；口令框用 `new-password`（Chromium 不认 `off`）；已有显式取值的
   不覆盖。视图里因此**不需要**再逐个写这些属性。
 - **原生右键菜单**：`document` 冒泡阶段拦 `contextmenu`，只有能选中文本、有复制粘贴价值
-  的元素放行（`input` / `textarea` / `contenteditable` / `.xterm` / `[data-native-menu]`），
-  其余（按钮、标签栏空白、窗格列表、弹层）一律 `preventDefault`。标签栏这类自带自定义
-  右键菜单的组件在自己的容器上先处理，不受影响。
+  的元素放行（`input` / `textarea` / `contenteditable` / `[data-native-menu]`），
+  其余（按钮、标签栏空白、窗格列表、弹层、终端）一律 `preventDefault`。标签栏、终端这类
+  自带自定义右键菜单的组件在自己的容器上先处理，不受影响。
 - 新增的组件若确实需要浏览器原生菜单（例如带格式的富文本区域），加 `data-native-menu`
   即可，不用改这段逻辑。
 - 样式侧再兜一层 `input:-webkit-autofill`（见 `styles.css` 第 2 节）：万一 WebView 强行
@@ -491,13 +491,17 @@ connect()
 - 执行语义按误操作成本分级：主机新建会话、标签直接切、历史/常用命令**只填入终端不回车**；
 - 面板本身是 `document` 级的 keydown 捕获，开着时外壳的全局快捷键直接让路。
 
-**终端内查找（`Ctrl+F`）**
+**终端内查找（`Ctrl+F` / 右键「查找」）**
 
-- 基于 `@xterm/addon-search`，高亮全部命中，右上角显示 `3/12`；`Enter` 下一个、`Shift+Enter` 上一个；
+- 基于 `@xterm/addon-search`，高亮全部命中，条上显示 `3/12`；`Enter` 下一个、`Shift+Enter` 上一个；
+- 查找条贴在**窗口底部**（`.find-bar`），打开时 `.stage-main.is-finding` 把 `.term-pool`
+  往上让出 44px——浮层不压住当前输入行；
+- 条上还有「查找全部」（高亮全部命中但不移动视口）与三个开关：正则 `.*`、区分大小写 `Aa`、
+  全词 `ab|`，开关状态只活在内存里，改了立刻按新语义重跑；
 - 命中计数来自 `onDidChangeResults`（需要开启 decorations，因此终端实例允许 proposed API）；
 - 高亮色随主题深浅切换（`findDecorations()`），只接受 `#RRGGBB`——xterm 装饰色读不到 CSS 变量；
-- `Esc` 关条并清除高亮；焦点已回到终端时也能关（外壳在捕获阶段兜住，弹窗/菜单开着时让位）；
-- 查找条占右上角时会下移分屏角标（`.is-finding`），两者不叠在一起。
+- 正则写错时 `SearchAddon` 会直接抛异常，`runFind` / `runFindAll` 各自兜住并显示「正则无效」；
+- `Esc` 关条并清除高亮；焦点已回到终端时也能关（外壳在捕获阶段兜住，弹窗/菜单开着时让位）。
 
 **字号缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`）**
 
@@ -512,7 +516,21 @@ connect()
 - 确认后仍走 `term.paste()`，bracketed paste 等终端能力保持原样；
 - 只拦粘贴，正常键入与单行粘贴不受影响；「本次会话不再提示」只活在内存里，重开窗口恢复提醒。
 
-### 5.5.1 rz / sz（ZMODEM）
+### 5.5.1 终端右键菜单（复制 / 粘贴 / 查找 / 高亮 / 清屏 / 跳命令）
+
+终端里的浏览器原生菜单没有任何一项可用，整套换成自带菜单（`src/term-menu.ts`，
+开在鼠标落点）。条目与语义见 `docs/product/terminal-context-menu.md`，这里只记三条硬约束：
+
+- **右键必须在自己容器上 `preventDefault` + `stopPropagation`**（`sessions.ts` 的
+  `contextmenu` 监听），否则 `desktop.ts` 的全局拦截只能管住「没人接」的空白处；
+- **「清屏」与「全部清除」不是一回事**：前者一行文本都不删，只在光标下面补空白行
+  再滚到「输入行顶到第一行」；后者走 `term.clear()`，连回滚一起丢；
+- **高亮是「文本 → 颜色」的规则**（存 `ui.json.highlights`），不是「某一行」的标记：
+  规则命中缓冲区里所有相同文本，因此「标记后其它位置一起亮」不需要额外状态；
+- **「清空高亮」删的是规则本身**（全局，所有终端一起恢复），所以要 `confirmDialog`；
+  「全部清除」清的只是这一屏缓冲区的高亮装饰，别把两者混成一句「清空」。
+
+### 5.5.2 rz / sz（ZMODEM）
 
 远端敲 `rz` / `sz` 时，本地弹出文件选择框（上传）或目录选择框（下载），
 不需要事先切任何模式。实现分两半：协议在前端 `src/zmodem.ts`（zmodem.js），

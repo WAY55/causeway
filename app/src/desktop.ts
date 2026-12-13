@@ -8,13 +8,17 @@
  * 统一在这里做，是因为视图全是运行期拼 HTML 的，逐个 input 加属性容易漏。
  */
 
-/** 有文本可选、可复制粘贴的地方，保留原生右键菜单。 */
+/**
+ * 有文本可选、可复制粘贴的地方，保留原生右键菜单。
+ *
+ * 终端（`.xterm`）**不**在这里：它有一套自己的菜单（复制 / 粘贴 / 查找 /
+ * 高亮 / 清屏 / 跳命令），由 `sessions.ts` 在自己的容器上拦下 `contextmenu`。
+ */
 const NATIVE_MENU_SELECTOR = [
   "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=reset]):not([type=range])",
   "textarea",
   // 用「有 contenteditable 且不为 false」覆盖，plaintext-only 这类取值也要放行
   "[contenteditable]:not([contenteditable='false'])",
-  ".xterm",
   "[data-native-menu]",
 ].join(",");
 

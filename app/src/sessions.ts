@@ -10,7 +10,7 @@
 
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type IDecoration, type IMarker } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 import {
@@ -25,8 +25,10 @@ import {
   type SessionInfo,
   type SessionStatus,
 } from "./api";
-import { getPrefs } from "./prefs";
+import { clearPainted, findMatches, paintHighlights } from "./highlight-paint";
+import { getPrefs, onPrefsChange } from "./prefs";
 import { pushHistory } from "./stores/history";
+import { addHighlight, type AddResult } from "./stores/highlights";
 import { detectTerminal, resolveTheme, terminalTheme, type TerminalProfile } from "./theme";
 import { dialog, errorText, escapeHtml, toast } from "./ui";
 import { ZmodemChannel } from "./zmodem";
@@ -53,6 +55,17 @@ interface TermEntry {
    */
   replaying: boolean;
   pending: Uint8Array[];
+  /**
+   * 已执行命令所在的行。用 marker 而不是行号：输出会把内容往下推、
+   * 回滚被裁掉时 marker 会自动失效，「转到上一个命令」不需要跟着重算。
+   */
+  commandMarks: IMarker[];
+  /** 「转到上/下一个命令」的游标；null = 跟着当前屏幕位置走 */
+  commandCursor: number | null;
+  /** 高亮装饰：重画前整批释放（marker 也一起释放，别让它们挂在缓冲区上） */
+  painted: IDecoration[];
+  /** 高亮重画的去抖定时器 */
+  paintTimer: number;
 }
 
 type Listener = () => void;
@@ -73,6 +86,11 @@ function newId(): string {
  */
 class LineTracker {
   private buffer = "";
+
+  /** 当前还没提交的半行（「复制命令」读的就是它，回车后会被清空） */
+  pending(): string {
+    return this.buffer;
+  }
 
   /** 返回本次写入里所有执行过的行：一次 data 里可能含多条命令（粘贴/宏） */
   feed(data: string): string[] {
@@ -96,6 +114,26 @@ class LineTracker {
     }
     return committed;
   }
+}
+
+/** 记住多少条「命令所在行」用于上下跳转：再多也没人会翻那么远 */
+const COMMAND_MARK_LIMIT = 200;
+/** 高亮重画的去抖：输出刷屏时不能每个 chunk 都全量扫一遍缓冲区 */
+const PAINT_DEBOUNCE = 360;
+
+/**
+ * 掐掉行首的提示符。
+ *
+ * bash / zsh / fish 的提示符形状几乎是无穷的（用户名、主机、路径、git 分支、
+ * 颜色、换行）。这里只处理最常见的「以 `$ # % > ❯` 结尾、后面跟空格」这一档，
+ * 认不出来就原样返回 —— 多返回一段路径也好过把命令本身截掉。
+ */
+function stripPrompt(line: string): string {
+  const trimmed = line.trimEnd();
+  const match = /^(?:.*?[$#%>❯»])\s+(.+)$/.exec(trimmed);
+  if (match) return match[1].trim();
+  // 整行只剩一个提示符（光标后面什么都没有）：没有命令可复制
+  return /[$#%>❯»]$/.test(trimmed) ? "" : trimmed;
 }
 
 /** 剪贴板文本的行数（忽略结尾换行，纯空白视为 0 行） */
@@ -149,6 +187,12 @@ export class Sessions {
   onCommand: ((sessionId: string, lines: string[]) => void) | null = null;
 
   /**
+   * 终端里按下右键时由 Workspace 注入：它负责弹自定义菜单。
+   * 这里只负责屏蔽浏览器原生菜单并把位置交出去。
+   */
+  onTermContextMenu: ((sessionId: string, event: MouseEvent) => void) | null = null;
+
+  /**
    * @param options.cleanupLeftovers 启动时清掉后端残留会话。
    *   主窗口固定为 true（webview 重载后旧终端已不可恢复）；
    *   独立窗口必须传 false —— 它要接管的正是这些「看起来像残留」的会话。
@@ -198,6 +242,17 @@ export class Sessions {
         } else {
           this.emit();
         }
+      }),
+    );
+
+    // 高亮规则改了（新增 / 删除 / 换色）：所有终端立刻重画一遍。
+    // 比较引用就够了 —— prefs 每次修改都会换一个新数组，不用深比。
+    let rules = getPrefs().highlights;
+    this.disposers.push(
+      onPrefsChange((next) => {
+        if (next.highlights === rules) return;
+        rules = next.highlights;
+        for (const id of this.terms.keys()) this.paintNow(id);
       }),
     );
 
@@ -262,6 +317,8 @@ export class Sessions {
       return false;
     }
     const payload = enter ? `${text}\r` : text;
+    // 带回车 = 真的执行了一条命令：记下位置，「转到上一个命令」要认得它
+    if (enter) this.markCommand(id);
     void api
       .shellWrite(id, bytesToBase64(new TextEncoder().encode(payload)))
       .catch((error) => toast(errorText(error), true));
@@ -429,11 +486,235 @@ export class Sessions {
   writeLine(id: string, line: string): boolean {
     const record = this.records.get(id);
     if (!record || record.status === "closed") return false;
+    this.markCommand(id);
     const payload = `${line}\r`;
     void api
       .shellWrite(id, bytesToBase64(new TextEncoder().encode(payload)))
       .catch(() => undefined);
     return true;
+  }
+
+  /* -------------------------------------------------- 终端内的操作 */
+
+  hasSelection(id: string): boolean {
+    return Boolean(this.terms.get(id)?.term.hasSelection());
+  }
+
+  selectionText(id: string): string {
+    return this.terms.get(id)?.term.getSelection() ?? "";
+  }
+
+  /** 复制选中内容到系统剪贴板；返回是否真的写成功了 */
+  async copySelection(id: string): Promise<boolean> {
+    const text = this.selectionText(id);
+    if (!text) return false;
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 当前「还没提交的命令」文本。
+   *
+   * 首选行内缓冲（用户一个字一个字敲进来的，提示符已经被自然排除了）；
+   * 没有缓冲时（刚重连、命令是从历史窗格发出去的）退化成「把光标前的整行
+   * 掐掉提示符」—— 提示符形状千奇百怪，只认最常见的 `$ # % > ❯` 结尾。
+   */
+  commandText(id: string): string {
+    const entry = this.terms.get(id);
+    if (!entry) return "";
+    const pending = entry.tracker.pending().trim();
+    if (pending) return pending;
+    const buffer = entry.term.buffer.active;
+    const line = buffer.getLine(buffer.baseY + buffer.cursorY);
+    if (!line) return "";
+    return stripPrompt(line.translateToString(true, 0, buffer.cursorX).trim());
+  }
+
+  /** 从系统剪贴板粘贴（读不到就提示，不静默失败） */
+  async pasteFromClipboard(id: string): Promise<void> {
+    let text = "";
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      toast("读不到剪贴板内容：系统拒绝了剪贴板访问，可改用 Ctrl+V / Shift+Insert 粘贴", true);
+      return;
+    }
+    if (!text) {
+      toast("剪贴板是空的");
+      return;
+    }
+    await this.pasteInto(id, text);
+  }
+
+  /**
+   * 把一段文本写进终端（右键「粘贴」「粘贴选中的文本」共用）。
+   * 多行内容仍然要经过确认：一次性粘贴 20 行就是一口气执行 20 条命令。
+   */
+  async pasteInto(id: string, text: string): Promise<void> {
+    const entry = this.terms.get(id);
+    if (!entry || !text) return;
+    const lines = countPasteLines(text);
+    if (lines > 1 && !this.pasteQuiet.has(id)) {
+      const record = this.records.get(id);
+      const result = await dialog({
+        title: "粘贴多行内容",
+        body: `将向「${escapeHtml(record?.title ?? "当前会话")}」粘贴 <b>${lines}</b> 行文本。<br />
+          多行内容会被一次性送到远端执行，请确认不是误操作。`,
+        actions: [{ label: "取消" }, { label: "粘贴", primary: true }, { label: "本次会话不再提示" }],
+      });
+      if (!result || result.action === "取消") return;
+      if (result.action === "本次会话不再提示") this.pasteQuiet.add(id);
+    }
+    // 等弹窗期间会话可能已经被关掉，别往废弃实例里写
+    if (this.terms.get(id) !== entry) return;
+    entry.term.paste(text);
+    entry.term.focus();
+  }
+
+  selectAll(id: string): void {
+    this.terms.get(id)?.term.selectAll();
+  }
+
+  clearSelection(id: string): void {
+    this.terms.get(id)?.term.clearSelection();
+  }
+
+  /**
+   * 清屏：**不删任何文本**，只把视口滚到「当前输入行成为第一行」。
+   *
+   * 终端里没有「只滚不删」的接口：光标行就是缓冲区最后一行，再往下滚不动。
+   * 所以先在光标下面补几行空白（纯本地写入，不发给远端），缓冲区变长之后
+   * 这一行才有可能成为底部页的首行；补完把光标移回原处，用户接着打字
+   * 就落在第一行，历史全部留在回滚里，往上滚还能看到。
+   * 备用缓冲区（vim / less 这类全屏程序）不动 —— 那里没有「提示符行」。
+   */
+  clearScreen(id: string): void {
+    const entry = this.terms.get(id);
+    if (!entry) return;
+    const term = entry.term;
+    const buffer = term.buffer.active;
+    if (buffer.type !== "normal") return;
+    const rows = term.rows;
+    const line = buffer.baseY + buffer.cursorY;
+    const filler = Math.max(0, line + rows - buffer.length);
+    entry.commandCursor = null;
+    if (!filler) {
+      this.scrollToRow(entry, line);
+      return;
+    }
+    // 用 LF 而不是 CRLF：保留列位置，补完再整体上移，光标回到原来的字符旁
+    term.write(`${"\n".repeat(filler)}\x1b[${filler}A`, () => this.scrollToRow(entry, line));
+  }
+
+  /** 全部清除：整个缓冲区（含回滚）连同高亮装饰一起丢掉 */
+  clearAll(id: string): void {
+    const entry = this.terms.get(id);
+    if (!entry) return;
+    clearPainted(entry.painted);
+    for (const mark of entry.commandMarks) mark.dispose();
+    entry.commandMarks = [];
+    entry.commandCursor = null;
+    entry.term.clear();
+    entry.term.clearSelection();
+  }
+
+  /** 有没有可供「转到上 / 下一个命令」的位置 */
+  hasCommandMarks(id: string): boolean {
+    return Boolean(this.terms.get(id)?.commandMarks.some((mark) => mark.line >= 0));
+  }
+
+  /**
+   * 转到上 / 下一个命令。
+   *
+   * 位置来自「敲回车那一刻」埋下的 marker，所以不需要识别提示符。
+   * 跳完把游标停在落点：再按一次才会继续往同方向走一步；
+   * 用户滚过滚轮就把游标清零，下次重新从光标位置起算。
+   */
+  jumpCommand(id: string, direction: -1 | 1): boolean {
+    const entry = this.terms.get(id);
+    if (!entry) return false;
+    const rows = entry.commandMarks
+      .filter((mark) => mark.line >= 0)
+      .map((mark) => mark.line)
+      .sort((a, b) => a - b);
+    if (!rows.length) return false;
+
+    const buffer = entry.term.buffer.active;
+    // 游标 = 上一次跳到的行；没跳过就从光标所在行起算（刚敲完的命令在光标上方一行）。
+    // 用户自己滚过滚轮后游标清零（见 createTerm 的 wheel 监听），重新跟着光标走。
+    const base = entry.commandCursor ?? buffer.baseY + buffer.cursorY;
+    const target =
+      direction < 0 ? [...rows].reverse().find((row) => row < base) : rows.find((row) => row > base);
+    if (target === undefined) {
+      if (direction > 0) {
+        entry.commandCursor = null;
+        entry.term.scrollToBottom();
+      }
+      return false;
+    }
+    entry.commandCursor = target;
+    this.scrollToRow(entry, target);
+    // 落点还在屏幕内时视口滚不动，靠选中这一行给出可见的反馈，
+    // 顺手也把「跳到的那条命令」变成可以直接复制的
+    const line = buffer.getLine(target);
+    if (line) {
+      entry.term.select(
+        0,
+        target,
+        Math.max(1, Math.min(entry.term.cols, line.translateToString(true).length)),
+      );
+    }
+    return true;
+  }
+
+  /** 把当前选中的单行文本加成一条高亮规则（同文本的其它位置会一起上色） */
+  markSelection(id: string, color: string): AddResult {
+    const entry = this.terms.get(id);
+    if (!entry?.term.hasSelection()) return "empty";
+    return addHighlight(entry.term.getSelection(), color);
+  }
+
+  /** 高亮管理窗口用：某段文本在**当前**会话里有多少处 */
+  highlightCount(text: string): number {
+    const entry = this.activeId ? this.terms.get(this.activeId) : undefined;
+    if (!entry || !text.trim()) return 0;
+    return findMatches(entry.term, text, 500).length;
+  }
+
+  /** 查找条用：当前视口顶部在缓冲区里的行号 */
+  viewportLine(id: string): number {
+    return this.terms.get(id)?.term.buffer.active.viewportY ?? 0;
+  }
+
+  scrollToLine(id: string, line: number): void {
+    const entry = this.terms.get(id);
+    if (entry) this.scrollToRow(entry, line);
+  }
+
+  /**
+   * 把视口滚到缓冲区的某一行。
+   *
+   * 不走 `Terminal.scrollToLine()`：那份实现依赖 xterm 自己同步滚动位置，
+   * 在当前版本上实测下来视口纹丝不动。DOM 渲染器里的视口就是个真滚动容器，
+   * 直接设 `scrollTop` 反而最可靠 —— 它本来就是鼠标滚轮走的那条路径，
+   * 设完之后 xterm 会自己把缓冲区位置与画面同步过来。
+   */
+  private scrollToRow(entry: TermEntry, line: number): void {
+    const viewport = entry.el.querySelector<HTMLElement>(".xterm-viewport");
+    const buffer = entry.term.buffer.active;
+    // scrollHeight 正好等于「缓冲区行数 × 行高」，用它换算行高，
+    // 不用去碰 xterm 的私有尺寸字段
+    const rowHeight = viewport && buffer.length > 0 ? viewport.scrollHeight / buffer.length : 0;
+    if (!viewport || !rowHeight) {
+      entry.term.scrollToLine(line);
+      return;
+    }
+    const max = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    viewport.scrollTop = Math.min(max, Math.max(0, Math.round(line * rowHeight)));
   }
 
   /** 某个会话是否有「用户还没看过」的新输出 */
@@ -462,6 +743,13 @@ export class Sessions {
     const index = this.order.indexOf(id);
     const entry = this.terms.get(id);
     if (!entry && !this.records.has(id)) return;
+    if (entry) {
+      // 先撤掉自己挂上去的东西：定时器、装饰、marker 都跟着这个实例走
+      if (entry.paintTimer) window.clearTimeout(entry.paintTimer);
+      clearPainted(entry.painted);
+      for (const mark of entry.commandMarks) mark.dispose();
+      entry.commandMarks = [];
+    }
     entry?.zmodem.dispose();
     entry?.term.dispose();
     entry?.el.remove();
@@ -600,6 +888,10 @@ export class Sessions {
       notified: false,
       replaying: false,
       pending: [],
+      commandMarks: [],
+      commandCursor: null,
+      painted: [],
+      paintTimer: 0,
     };
     this.terms.set(id, entry);
 
@@ -613,6 +905,29 @@ export class Sessions {
     );
 
     this.guardPaste(entry);
+
+    // 原生右键菜单在终端里毫无用处（复制粘贴都有自己的实现），
+    // 一律换成自定义菜单：位置就取鼠标落点。
+    el.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      this.activate(id);
+      entry.term.focus();
+      this.onTermContextMenu?.(id, event);
+    });
+
+    // 输出落屏后补画高亮：新打印出来的内容也要上色（去抖，别按 chunk 扫缓冲区）
+    term.onWriteParsed(() => this.schedulePaint(id));
+
+    // 用户自己滚轮翻过页：「转到上/下一个命令」的游标就失效了，
+    // 下次从当前光标位置重新起算（否则会从上次的落点继续，看起来跳错地方）
+    el.addEventListener(
+      "wheel",
+      () => {
+        entry.commandCursor = null;
+      },
+      { passive: true },
+    );
 
     if (banner) term.writeln(banner);
 
@@ -637,7 +952,10 @@ export class Sessions {
       const lines = entry.tracker.feed(data);
       // 命令同步：Workspace 在这个回调里把整行发给同组的其它会话。
       // 广播走 `writeLine` 直达 pty，不经过它们的 onData，所以不会循环。
-      if (lines.length) this.onCommand?.(id, lines);
+      if (lines.length) {
+        this.markCommand(id);
+        this.onCommand?.(id, lines);
+      }
       if (!lines.length || !getPrefs().captureTerminalHistory) return;
       for (const line of lines) {
         void pushHistory({
@@ -671,29 +989,53 @@ export class Sessions {
         const text = event.clipboardData?.getData("text") ?? "";
         if (!text) return;
         if (this.pasteQuiet.has(entry.id)) return;
-        const lines = countPasteLines(text);
-        if (lines <= 1) return;
+        if (countPasteLines(text) <= 1) return;
         event.preventDefault();
         event.stopPropagation();
-        void this.confirmPaste(entry, text, lines);
+        void this.pasteInto(entry.id, text);
       },
       true,
     );
   }
 
-  private async confirmPaste(entry: TermEntry, text: string, lines: number): Promise<void> {
-    const record = this.records.get(entry.id);
-    const result = await dialog({
-      title: "粘贴多行内容",
-      body: `将向「${escapeHtml(record?.title ?? "当前会话")}」粘贴 <b>${lines}</b> 行文本。<br />
-        多行内容会被一次性送到远端执行，请确认不是误操作。`,
-      actions: [{ label: "取消" }, { label: "粘贴", primary: true }, { label: "本次会话不再提示" }],
-    });
-    if (!result || result.action === "取消") return;
-    if (result.action === "本次会话不再提示") this.pasteQuiet.add(entry.id);
-    // 弹窗期间会话可能已经被关掉，别往废弃实例里写
-    if (this.terms.get(entry.id) !== entry) return;
-    entry.term.paste(text);
+  /**
+   * 记一个「命令所在行」。
+   * 用 marker 而不是行号：之后的输出会把内容往下推、回滚超限时整行会被裁掉，
+   * marker 会跟着走 / 自动失效，跳转逻辑不用做任何补偿。
+   */
+  private markCommand(id: string): void {
+    const entry = this.terms.get(id);
+    if (!entry) return;
+    const buffer = entry.term.buffer.active;
+    // 备用缓冲区（vim / less）里没有「提示符行」这回事
+    if (buffer.type !== "normal") return;
+    const marker = entry.term.registerMarker(0);
+    if (!marker) return;
+    entry.commandMarks.push(marker);
+    if (entry.commandMarks.length > COMMAND_MARK_LIMIT) entry.commandMarks.shift()?.dispose();
+    entry.commandCursor = null;
+  }
+
+  /** 去抖重画高亮：没有规则时什么都不做 */
+  private schedulePaint(id: string): void {
+    const entry = this.terms.get(id);
+    if (!entry || !getPrefs().highlights.length) return;
+    if (entry.paintTimer) window.clearTimeout(entry.paintTimer);
+    entry.paintTimer = window.setTimeout(() => {
+      entry.paintTimer = 0;
+      this.paintNow(id);
+    }, PAINT_DEBOUNCE);
+  }
+
+  private paintNow(id: string): void {
+    const entry = this.terms.get(id);
+    if (!entry) return;
+    if (entry.paintTimer) {
+      window.clearTimeout(entry.paintTimer);
+      entry.paintTimer = 0;
+    }
+    clearPainted(entry.painted);
+    entry.painted = paintHighlights(entry.term, getPrefs().highlights);
   }
 
   private setActive(id: string | null): void {
@@ -736,7 +1078,10 @@ export class Sessions {
     this.disposers.forEach((fn) => fn());
     this.disposers = [];
     this.observer?.disconnect();
-    for (const entry of this.terms.values()) entry.term.dispose();
+    for (const entry of this.terms.values()) {
+      if (entry.paintTimer) window.clearTimeout(entry.paintTimer);
+      entry.term.dispose();
+    }
     this.terms.clear();
   }
 }

@@ -91,13 +91,17 @@ app/
 终端本体（P0）已补齐日常高频动作：
 
 - `Ctrl+K` 命令面板：一个输入框搜标签 / 主机 / 历史命令 / 常用命令，命令只填入终端不自动执行；
-- `Ctrl+F` 终端内查找：高亮全部命中、显示 `3/12`，`Enter`/`Shift+Enter` 跳转，`Esc` 清除；
+- `Ctrl+F`（或终端右键「查找」）终端内查找：高亮全部命中、显示 `3/12`，`Enter`/`Shift+Enter` 跳转，
+  条上还有「查找全部」与正则 / 区分大小写 / 全词三个开关，`Esc` 清除；
+- 终端右键菜单：复制 / 复制命令 / 粘贴 / 粘贴选中文本 / 全选 / 查找 / 转到上一条·下一条命令 /
+  标记颜色（同文本全终端同步高亮）/ 高亮文本管理 / 清空高亮 / 清屏 / 全部清除；
 - `Ctrl+=` / `Ctrl+-` / `Ctrl+0`：字号 9–24px 全局缩放，写进 `ui.json` 记住；
 - 标签内分屏（`Ctrl+Shift+D` 左右 / `Ctrl+Shift+E` 上下）：两屏是两条独立 SSH 会话，
   标题显示 `· 1/2`，关掉一屏另一屏自动占满；
 - 多行粘贴先确认（可「本次会话不再提示」），拦住「一口气执行 20 条 SQL」。
 
-细节见 [`docs/ui-workspace.md`](docs/ui-workspace.md)。
+细节见 [`docs/ui-workspace.md`](docs/ui-workspace.md)；右键菜单与高亮的取舍见
+[`docs/product/terminal-context-menu.md`](docs/product/terminal-context-menu.md)。
 
 ## 开发期浏览器预览
 

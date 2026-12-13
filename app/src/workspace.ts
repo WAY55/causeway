@@ -15,6 +15,7 @@ import { api, closeSelfWindow, type Host, type TabSpec } from "./api";
 import { onBus } from "./bus";
 import { getPrefs } from "./prefs";
 import type { Sessions } from "./sessions";
+import { openTerminalMenu } from "./term-menu";
 import { findDecorations, resolveTheme } from "./theme";
 import {
   closePopover,
@@ -29,6 +30,7 @@ import {
   type View,
 } from "./ui";
 import { mountCommand } from "./views/command";
+import { openHighlightManager } from "./views/highlight-manager";
 import { mountSettings } from "./views/settings";
 import { mountSftp } from "./views/sftp";
 import { mountTunnels } from "./views/tunnels";
@@ -91,6 +93,9 @@ const SETTINGS_KEY = "settings";
 
 const GROUP_COLORS = 6;
 
+/** 查找条上的三个开关，和 SearchAddon 的选项名一一对应 */
+type FindOptions = { regex: boolean; caseSensitive: boolean; wholeWord: boolean };
+
 export class Workspace {
   private tabs: Tab[] = [];
   private activeKey: string | null = null;
@@ -140,6 +145,10 @@ export class Workspace {
   private findTarget: string | null = null;
   private findAddon: SearchAddon | null = null;
   private findUnsub: (() => void) | null = null;
+  /** 查找选项（一次查找的临时偏好，不落盘） */
+  private findOptions: FindOptions = { regex: false, caseSensitive: false, wholeWord: false };
+  /** 上一次动作是「查找全部」：计数按总数显示，而不是「第几个 / 共几个」 */
+  private findAll = false;
 
   private sessions: Sessions;
   private getHosts: () => Host[];
@@ -162,6 +171,17 @@ export class Workspace {
     sessions.attachPool(this.termPool);
     // 命令同步的唯一落点：Session 里敲回车 → 这里决定要不要转发给同组会话
     sessions.onCommand = (sessionId, lines) => this.broadcastCommand(sessionId, lines);
+    // 终端里点右键：原生菜单在会话里没用，换成这一套菜单
+    sessions.onTermContextMenu = (sessionId, event) => {
+      openTerminalMenu({
+        sessions: this.sessions,
+        sessionId,
+        x: event.clientX,
+        y: event.clientY,
+        find: () => this.openFind(),
+        manageHighlights: () => openHighlightManager(this.sessions),
+      });
+    };
     this.unsubscribeSessions = sessions.onChange(() => this.syncWithSessions());
     // 主机是异步加载的：空状态里的「常去主机」要在数据到位后补上，
     // 否则首次启动（还没开过会话）时会看到一片空白卡片
@@ -194,8 +214,13 @@ export class Workspace {
           <span class="find-icon">${icon("search", 13)}</span>
           <input data-find-input placeholder="在终端中查找" spellcheck="false" />
           <span class="find-count" data-find-count></span>
-          <button type="button" class="icon-btn" data-find-prev title="上一个（Shift+Enter）">${icon("up", 13)}</button>
-          <button type="button" class="icon-btn" data-find-next title="下一个（Enter）">${icon("down", 13)}</button>
+          <button type="button" class="icon-btn" data-find-prev title="查找上一个（Shift+Enter）">${icon("up", 13)}</button>
+          <button type="button" class="icon-btn" data-find-next title="查找下一个（Enter）">${icon("down", 13)}</button>
+          <button type="button" class="find-text" data-find-all title="高亮全部匹配，不移动视口">查找全部</button>
+          <span class="find-sep"></span>
+          <button type="button" class="find-toggle" data-find-opt="regex" title="使用正则表达式">.*</button>
+          <button type="button" class="find-toggle" data-find-opt="caseSensitive" title="区分大小写">Aa</button>
+          <button type="button" class="find-toggle" data-find-opt="wholeWord" title="全词匹配">ab|</button>
           <button type="button" class="icon-btn" data-find-close title="关闭（Esc）">${icon("close", 12)}</button>
         </div>
         <div class="tool-host" hidden></div>
@@ -2057,7 +2082,56 @@ export class Workspace {
     });
     this.findEl.querySelector("[data-find-prev]")!.addEventListener("click", () => this.runFind(false, false));
     this.findEl.querySelector("[data-find-next]")!.addEventListener("click", () => this.runFind(true, false));
+    this.findEl.querySelector("[data-find-all]")!.addEventListener("click", () => this.runFindAll());
     this.findEl.querySelector("[data-find-close]")!.addEventListener("click", () => this.closeFind());
+
+    // 三个开关：改了立刻按新语义重跑一遍（词没变，但命中集合变了）
+    this.findEl.querySelectorAll<HTMLElement>("[data-find-opt]").forEach((node) => {
+      node.addEventListener("click", () => {
+        const key = node.dataset.findOpt as keyof FindOptions;
+        if (!(key in this.findOptions)) return;
+        const next = { ...this.findOptions };
+        next[key] = !next[key];
+        this.findOptions = next;
+        this.paintFindOptions();
+        if (this.findTerm) this.runFind(true, false);
+        this.findInput.focus();
+      });
+    });
+    this.paintFindOptions();
+  }
+
+  private paintFindOptions(): void {
+    this.findEl.querySelectorAll<HTMLElement>("[data-find-opt]").forEach((node) => {
+      const key = node.dataset.findOpt as keyof FindOptions;
+      const on = Boolean(this.findOptions[key]);
+      node.classList.toggle("is-on", on);
+      node.setAttribute("aria-pressed", String(on));
+    });
+  }
+
+  private setFindCount(text: string, empty = false): void {
+    this.findCount.textContent = text;
+    this.findCount.classList.toggle("is-empty", empty);
+  }
+
+  /**
+   * 一次查找的全部选项。
+   * 正则/大小写/全词直接交给 SearchAddon 的原生实现，自己重写一遍容易在
+   * 宽字符与折断行上出错；高亮色按当前主题取，深浅两套才不会互相糊成一片。
+   */
+  private searchOptions(incremental: boolean): {
+    regex: boolean;
+    caseSensitive: boolean;
+    wholeWord: boolean;
+    incremental: boolean;
+    decorations: ReturnType<typeof findDecorations>;
+  } {
+    return {
+      ...this.findOptions,
+      incremental,
+      decorations: findDecorations(resolveTheme(getPrefs().theme)),
+    };
   }
 
   /** Ctrl+F：在当前聚焦的终端上打开查找条（不动滚动位置，除非跳到命中） */
@@ -2067,9 +2141,10 @@ export class Workspace {
       return;
     }
     this.findEl.hidden = false;
-    // 查找条占着右上角：分屏角标往下让一格，两者都能点到
+    // 查找条占住底部一条：终端区域跟着让出来，当前输入行不会被盖住
     this.mainEl.classList.add("is-finding");
     this.syncFindTarget(true);
+    window.requestAnimationFrame(() => this.fitActiveTab());
     this.findInput.focus();
     this.findInput.select();
   }
@@ -2079,15 +2154,16 @@ export class Workspace {
     return !this.findEl.hidden;
   }
 
-  closeFind(): void {    this.findAddon?.clearDecorations();
+  closeFind(): void {
+    this.findAddon?.clearDecorations();
     this.findUnsub?.();
     this.findUnsub = null;
     this.findAddon = null;
     this.findTarget = null;
     this.findTerm = "";
+    this.findAll = false;
     this.findInput.value = "";
-    this.findCount.textContent = "";
-    this.findCount.classList.remove("is-empty");
+    this.setFindCount("");
     this.findEl.hidden = true;
     this.mainEl.classList.remove("is-finding");
     this.fitActiveTab();
@@ -2110,19 +2186,24 @@ export class Workspace {
     this.findUnsub = null;
     this.findAddon = this.sessions.searchAddon(sessionId) ?? null;
     this.findTarget = sessionId;
-    this.findCount.textContent = "";
-    this.findCount.classList.remove("is-empty");
+    this.findAll = false;
+    this.setFindCount("");
 
     if (this.findAddon) {
       const sub = this.findAddon.onDidChangeResults(({ resultIndex, resultCount }) => {
         if (!this.findTerm) return;
-        const empty = resultCount === 0;
-        this.findCount.textContent = empty
-          ? "无匹配"
-          : resultIndex < 0
-            ? `${resultCount} 处`
-            : `${resultIndex + 1}/${resultCount}`;
-        this.findCount.classList.toggle("is-empty", empty);
+        if (this.findAll) {
+          this.setFindCount(resultCount ? `全部 ${resultCount} 处` : "无匹配", resultCount === 0);
+          return;
+        }
+        this.setFindCount(
+          resultCount === 0
+            ? "无匹配"
+            : resultIndex < 0
+              ? `${resultCount} 处`
+              : `${resultIndex + 1}/${resultCount}`,
+          resultCount === 0,
+        );
       });
       this.findUnsub = () => sub.dispose();
     }
@@ -2136,18 +2217,58 @@ export class Workspace {
     if (!addon) return;
     const term = this.findInput.value;
     this.findTerm = term;
+    this.findAll = false;
     if (!term) {
       addon.clearDecorations();
-      this.findCount.textContent = "";
-      this.findCount.classList.remove("is-empty");
+      this.setFindCount("");
       return;
     }
-    const options = { incremental, decorations: findDecorations(resolveTheme(getPrefs().theme)) };
-    const hit = forward ? addon.findNext(term, options) : addon.findPrevious(term, options);
-    if (!hit) {
-      this.findCount.textContent = "无匹配";
-      this.findCount.classList.add("is-empty");
+    let hit = false;
+    try {
+      const options = this.searchOptions(incremental);
+      hit = forward ? addon.findNext(term, options) : addon.findPrevious(term, options);
+    } catch {
+      // SearchAddon 不吞异常：正则写错（`[`、`(` 没配对）会直接抛出来
+      this.setFindCount("正则无效", true);
+      return;
     }
+    if (!hit) this.setFindCount("无匹配", true);
+  }
+
+  /**
+   * 查找全部：把所有命中一起高亮，但**不移动视口**。
+   * 「全部」回答的是「哪里还有」，位置要留在用户原来在看的地方；
+   * findNext 会顺手跳到第一个并选中它，这两步都撤销掉。
+   */
+  private runFindAll(): void {
+    const addon = this.findAddon;
+    if (!addon) return;
+    const term = this.findInput.value;
+    this.findTerm = term;
+    if (!term) {
+      addon.clearDecorations();
+      this.setFindCount("");
+      return;
+    }
+    const target = this.findTarget;
+    const top = target ? this.sessions.viewportLine(target) : null;
+    this.findAll = true;
+    let hit = false;
+    try {
+      hit = addon.findNext(term, this.searchOptions(false));
+    } catch {
+      this.findAll = false;
+      this.setFindCount("正则无效", true);
+      return;
+    }
+    if (!hit) {
+      this.setFindCount("无匹配", true);
+      return;
+    }
+    if (!target) return;
+    addon.clearActiveDecoration();
+    this.sessions.clearSelection(target);
+    if (top !== null) this.sessions.scrollToLine(target, top);
   }
 
   /** 活动标签里所有终端一起重排（分屏时两屏都要 fit） */

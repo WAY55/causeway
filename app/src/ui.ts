@@ -75,6 +75,14 @@ const ICONS: Record<string, string> = {
   trash: '<path d="M4.6 6.2h10.8M8 6.2V4.6h4v1.6M6.2 6.2l.7 9h6.2l.7-9"/>',
   play: '<path d="M7.2 5.4l7 4.6-7 4.6z"/>',
   copy: '<rect x="7" y="7" width="8.4" height="8.4" rx="1.4"/><path d="M12.6 4.6H6a1.4 1.4 0 0 0-1.4 1.4v6.6"/>',
+  paste:
+    '<rect x="6.2" y="4.4" width="7.6" height="11.4" rx="1.4"/><path d="M8.4 4.4V3.2h3.2v1.2"/><path d="M8.4 9h3.2M8.4 12h3.2"/>',
+  marker:
+    '<path d="M4.4 15.6h4.2l7-7a1.8 1.8 0 0 0 0-2.6l-1.6-1.6a1.8 1.8 0 0 0-2.6 0l-7 7z"/><path d="M12 13.6l-1.6-1.6"/>',
+  selectAll:
+    '<rect x="3.4" y="3.4" width="13.2" height="13.2" rx="1.8"/><path d="M6.6 7h6.8M6.6 10h6.8M6.6 13h4.2"/>',
+  eraser:
+    '<path d="M4.4 11.8l6.2-6.2a1.6 1.6 0 0 1 2.3 0l2.2 2.2a1.6 1.6 0 0 1 0 2.3l-4.3 4.3H6.6z"/><path d="M3.6 16.2h12.8"/>',
   export: '<path d="M10 12.6V3.8M6.6 7.2L10 3.8l3.4 3.4"/><path d="M4.4 12.8v2.4h11.2v-2.4"/>',
   import: '<path d="M10 3.8v8.4M6.6 8.8L10 12.2l3.4-3.4"/><path d="M4.4 12.8v2.4h11.2v-2.4"/>',
   gear:
@@ -252,6 +260,22 @@ export function popover(
   document.addEventListener("keydown", onKey, true);
   window.addEventListener("resize", close);
   activePopover = { node: content, anchor, close };
+}
+
+/**
+ * 在鼠标落点弹一个菜单（终端右键菜单用）。
+ *
+ * 复用 popover 的定位与关闭逻辑：造一个 1px 的隐形锚点放在落点上，
+ * 菜单就按「锚点下方、左边缘对齐」展开，贴近窗口底部时自动翻到上方，
+ * 任何一侧贴边都会被夹回视口内。
+ */
+export function contextMenu(x: number, y: number, content: HTMLElement): void {
+  const anchor = document.createElement("div");
+  anchor.className = "menu-anchor";
+  anchor.style.left = `${Math.round(x)}px`;
+  anchor.style.top = `${Math.round(Math.max(0, y - 6))}px`;
+  document.body.appendChild(anchor);
+  popover(anchor, content, { align: "left", onClose: () => anchor.remove() });
 }
 
 /* ------------------------------------------------------------------ 对话框 */

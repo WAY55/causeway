@@ -177,6 +177,9 @@ pub async fn detached_open(
         // Windows 上这个 handler 会接管 OLE 拖放，网页里的 HTML5 drag & drop
         // 连 dragstart 都不发 —— 标签拖拽（合并分组 / 拖出成窗）全靠它，必须关掉。
         .disable_drag_drop_handler()
+        // 终端右键菜单的「粘贴」要读剪贴板：Windows 下不显式开这个开关，
+        // WebView2 会为 clipboard-read 弹一次权限框（甚至直接拒绝）。
+        .enable_clipboard_access()
         .build()
         .map_err(|e| format!("创建独立窗口失败：{e}"))?;
 

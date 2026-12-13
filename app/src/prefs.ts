@@ -27,6 +27,41 @@ export type FilesView = "list" | "grid";
 export type HistoryView = "list" | "card";
 export const AREAS: Area[] = ["left", "right", "bottom"];
 
+/**
+ * 终端高亮规则：一段文本 + 一个颜色。
+ *
+ * 规则是对**文本**而不是对某一行：终端里所有出现这段文本的位置都会上色，
+ * 所以「标记后其它位置一起亮」不需要额外的状态。
+ * `color` 只能是 `#RRGGBB` —— xterm 的装饰色不认别的格式。
+ */
+export interface HighlightRule {
+  id: string;
+  text: string;
+  color: string;
+}
+
+/** 高亮规则条数上限 / 单条文本长度上限（太长的规则既画不出来也不实用） */
+export const HIGHLIGHT_MAX = 40;
+export const HIGHLIGHT_TEXT_MAX = 120;
+
+/**
+ * 可选的标记色。
+ *
+ * 只有这几档、而且都是固定 `#RRGGBB`：装饰色一旦允许任意输入，
+ * 浅色主题上的对比度就没法保证，前端还得再算一遍前景色。
+ */
+export const HIGHLIGHT_COLORS: Array<{ color: string; label: string }> = [
+  { color: "#F5D76E", label: "黄" },
+  { color: "#7FD68C", label: "绿" },
+  { color: "#6FC3FF", label: "蓝" },
+  { color: "#C79BFF", label: "紫" },
+  { color: "#FF9C9C", label: "红" },
+  { color: "#6FE3D6", label: "青" },
+];
+export const DEFAULT_HIGHLIGHT_COLOR = HIGHLIGHT_COLORS[0].color;
+/** 标记色都很浅，前景统一压成深色，深色主题下也读得清 */
+export const HIGHLIGHT_FOREGROUND = "#14181f";
+
 export const DOCK_LIMITS: Record<Area, { min: number; max: number; def: number }> = {
   left: { min: 200, max: 460, def: 272 },
   right: { min: 220, max: 520, def: 292 },
@@ -87,6 +122,8 @@ export interface UiPrefs {
   filesShowHidden: boolean;
   /** 历史命令窗格的呈现方式 */
   historyView: HistoryView;
+  /** 终端高亮规则（右键菜单「标记颜色」产生，重启后仍然生效） */
+  highlights: HighlightRule[];
 }
 
 export const LAYOUT_PRESETS: Array<{
@@ -163,6 +200,8 @@ export function defaultPrefs(): UiPrefs {
     filesShowHidden: true,
     // 默认跟底部停靠区的紧凑行一致；卡片块更适合侧栏或浮动窗格
     historyView: "list",
+    // 高亮规则默认没有：右键「标记颜色」才会往里加
+    highlights: [],
   };
 }
 
@@ -184,6 +223,33 @@ function isDock(value: unknown): value is Dock {
 
 function isArea(value: unknown): value is Area {
   return value === "left" || value === "right" || value === "bottom";
+}
+
+/**
+ * 高亮规则收敛：丢掉空文本/颜色非法的项，按文本（不区分大小写）去重，
+ * 条数与单条长度都夹在上限内。`id` 只在界面里当列表键用，缺失时补一个。
+ */
+function clampHighlights(value: unknown): HighlightRule[] {
+  if (!Array.isArray(value)) return [];
+  const out: HighlightRule[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (out.length >= HIGHLIGHT_MAX) break;
+    if (!item || typeof item !== "object") continue;
+    const source = item as Partial<HighlightRule>;
+    const text = typeof source.text === "string" ? source.text.trim() : "";
+    if (!text || text.length > HIGHLIGHT_TEXT_MAX) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const color =
+      typeof source.color === "string" && /^#[0-9a-fA-F]{6}$/.test(source.color)
+        ? source.color.toUpperCase()
+        : DEFAULT_HIGHLIGHT_COLOR;
+    const id = typeof source.id === "string" && source.id ? source.id : `hl${out.length + 1}`;
+    out.push({ id, text, color });
+  }
+  return out;
 }
 
 function clampRect(value: unknown): FloatRect | undefined {
@@ -235,6 +301,8 @@ export function normalizePrefs(raw: unknown): UiPrefs {
   if (source.historyView === "list" || source.historyView === "card") {
     base.historyView = source.historyView;
   }
+
+  base.highlights = clampHighlights(source.highlights);
 
   // 主机分组折叠状态：只认字符串路径，顺手去重（旧路径找不到分组时自然被忽略）。
   // 空串是「未分组」这一伪分组的路径，必须保留，不能按 falsy 过滤掉。

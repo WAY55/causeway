@@ -1254,6 +1254,53 @@ export class Workspace {
     this.closeIfEmpty();
   }
 
+  /**
+   * 归属已经改到别的窗口：本地立刻摘标签（`sessions:departed` 的落点）。
+   *
+   * 与 `moveKeyToWindow` 里那次「先摘再移」互为兜底：正常情况下这里什么也不用做
+   * （标签已经没了，会话记录也 release 过），但只要有一次本地摘除没走到，
+   * 这条广播就会把多余的标签收掉 —— 同一个会话在两个窗口各有一个终端，
+   * 两边都会收到同一份 `ssh:data`，屏幕内容一模一样，也就是用户看到的「两个一样的会话」。
+   */
+  forgetSessions(ids: string[]): void {
+    const gone = new Set(ids.filter(Boolean));
+    if (!gone.size) return;
+
+    // 摘标签到 release 之间有一段「记录还在、标签已经没了」的空档：
+    // 这段时间正好有别的接管在跑的话，孤儿兜底会把它们补成单会话标签
+    const list = [...gone];
+    this.park(list);
+    let touched = false;
+    try {
+      for (const tab of [...this.tabs]) {
+        if (tab.kind !== "term") continue;
+        const left = tab.sessionIds.filter((id) => !gone.has(id));
+        if (left.length === tab.sessionIds.length) continue;
+        touched = true;
+        if (!left.length) {
+          this.removeTabLocally(tab.key);
+          continue;
+        }
+        // 只搬走了一部分（正常搬运以整标签为单位，这里是防御性处理）：
+        // 留住剩下的屏，key 跟着首屏走，别留一个指向已搬走会话的旧 key
+        tab.sessionIds = left;
+        if (left.length === 1) tab.split = "row";
+        tab.key = `term:${left[0]}`;
+      }
+      for (const id of gone) this.sessions.release(id);
+    } finally {
+      this.unpark(list);
+    }
+    if (touched) {
+      this.pruneGroups();
+      this.render();
+      if (this.activeKey) this.mountActiveTab();
+      else this.disposeView();
+      this.emit();
+    }
+    this.closeIfEmpty();
+  }
+
   /** 本地摘标签：不动后端会话，拆窗 / 跨窗口移交共用 */
   private removeTabLocally(key: string): void {
     const index = this.tabs.findIndex((item) => item.key === key);
@@ -1279,8 +1326,21 @@ export class Workspace {
    *
    * 一个快照 = 一个标签：`sessions` 的顺序就是主屏与第二屏的顺序，
    * 同名分组会按名字重建（分组 id 只在各自窗口里有效）。
+   *
+   * **同一窗口内的接管必须串行**：两次接管交错跑，都会在 `sessionList()` 那个
+   * await 之后才建标签，谁也看不见对方刚建的，于是同一个会话被建成两个标签
+   * （两个终端收同一份 `ssh:data`，屏幕一模一样）。窗口刚起来时「接管已登记的
+   * 标签」与「拖进来一个新标签」正好会撞上，这条队列就是为此。
    */
-  async adoptSessions(specs: TabSpec[]): Promise<void> {
+  adoptSessions(specs: TabSpec[]): Promise<void> {
+    const run = this.adoptQueue.then(() => this.adoptSessionsOnce(specs));
+    this.adoptQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private adoptQueue: Promise<void> = Promise.resolve();
+
+  private async adoptSessionsOnce(specs: TabSpec[]): Promise<void> {
     const wanted = specs
       .map((spec) => ({
         sessions: [...new Set(spec.sessions.filter(Boolean))],
@@ -1300,19 +1360,28 @@ export class Workspace {
     const byId = new Map(list.map((info) => [info.id, info]));
 
     let firstKey: string | null = null;
+    // 本窗口已经显示的会话：**同一个会话不能挂到第二个标签上**。
+    // 两个标签会同时收同一份 `ssh:data`，屏幕上就是两个一模一样的会话；
+    // 跨窗口搬运时源窗口的标签要是漏摘了，到岸这一侧也靠这条守住。
+    const owned = new Set<string>();
+    for (const tab of this.tabs) {
+      if (tab.kind !== "term") continue;
+      for (const id of tab.sessionIds) owned.add(id);
+    }
+
     this.adopting += 1;
     try {
       for (const spec of wanted) {
-        const infos = spec.sessions
+        const fresh = spec.sessions.filter((id) => !owned.has(id));
+        if (!fresh.length) {
+          const existing = this.findTabBySession(spec.sessions[0]);
+          if (existing && !firstKey) firstKey = existing.key;
+          continue;
+        }
+        const infos = fresh
           .map((id) => byId.get(id))
           .filter((info): info is NonNullable<typeof info> => Boolean(info));
         if (!infos.length) continue;
-
-        const owner = this.findTabBySession(infos[0].id);
-        if (owner) {
-          if (!firstKey) firstKey = owner.key;
-          continue;
-        }
 
         for (const info of infos) await this.sessions.adopt(info);
 
@@ -1322,6 +1391,7 @@ export class Workspace {
           sessionIds: infos.map((info) => info.id),
           split: infos.length > 1 ? spec.split : "row",
         };
+        for (const info of infos) owned.add(info.id);
         if (spec.group) {
           const gid = this.groupByName(spec.group) ?? this.createGroup(spec.group, spec.sync);
           tab.group = gid;

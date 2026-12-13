@@ -739,6 +739,22 @@ MCP 的 `ssh_connect` / `ssh_disconnect` 复用同一张会话表：
 | `Ctrl/Cmd + Enter` | 命令执行页执行 |
 | `Esc` | 关闭菜单/弹窗、关闭查找条、清空搜索框 |
 
+**终端自己的那一组**（在 `sessions.ts` 的 `attachCustomKeyEventHandler` 里，只在终端聚焦时生效，
+与右键菜单一一对应，菜单右侧写着同一份提示）：
+
+| 快捷键 | 动作 |
+| --- | --- |
+| `Shift + Del` | 复制选区（Windows 上这个组合是「剪切」，终端没有剪切） |
+| `Shift + Ins` | 粘贴 |
+| `Ctrl + Shift + X` | 把选区当输入再写回终端（等价中键粘贴） |
+| `Ctrl + Shift + A` | 全选 |
+| `Ctrl + L` | 清屏（仅普通缓冲区；vim / less 里让给程序自己重绘） |
+| `Ctrl + Shift + ← / →` | 转到上 / 下一个命令 |
+
+这些按键返回 `false` 时不只拦住 xterm（不写进 pty），还会 `preventDefault` ——
+否则 `Ctrl+Shift+A` 会被 WebView 当成「搜索标签页」，`Shift+Del` 会落到浏览器的剪切上。
+`Ctrl+L` 是唯一按上下文让路的：全屏程序（备用缓冲区）里既不接管也不清屏，原样交给远端。
+
 快捷键在捕获阶段处理并 `preventDefault`，避免被 xterm 当作终端输入吞掉。
 `Ctrl+K` / `Ctrl+F` 因此会盖掉 readline 的同名绑定——这是「找东西」优先于「编辑当前行」的有意取舍，
 菜单项与快捷键说明表里都写明了，用户能预期。

@@ -446,6 +446,9 @@ export class Sessions {
       this.activate(info.id);
       return;
     }
+    // 记录还在、终端没了（上一次接管只做了一半）：先把残留清掉再建，
+    // 否则 `order` 里会留下两个同 id，会话列表把同一个会话数两遍。
+    if (this.records.has(info.id)) this.forget(info.id);
     // 先发快照请求再建终端：此后到达的实时数据都在 pending 里排队，
     // 与快照内容不重叠（快照截止于请求那一刻）
     const snapshot = api.sessionReplay(info.id).catch(() => null);
@@ -905,6 +908,63 @@ export class Sessions {
     );
 
     this.guardPaste(entry);
+
+    // 终端快捷键：与右键菜单一一对应（菜单右侧的提示就是这张表）。
+    //
+    // 自定义处理器返回 false 时 xterm 不再处理这个按键，也就不会写进 pty；
+    // 同时显式 preventDefault —— 否则 Ctrl+Shift+A（浏览器「搜索标签页」）
+    // 这类默认行为会从 WebView 那一层接过去。
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
+      const key = event.key;
+      const mod = event.ctrlKey || event.metaKey;
+      const shift = event.shiftKey;
+
+      const run = (action: () => void): boolean => {
+        event.preventDefault();
+        action();
+        return false;
+      };
+
+      // Shift+Del / Shift+Ins：Windows 上这对组合是「剪切 / 粘贴」，
+      // 终端里没有剪切，落到「复制」才是用户真正想要的
+      if (shift && !mod && !event.altKey && key === "Delete") {
+        return run(() =>
+          void this.copySelection(id).then((ok) => {
+            if (!ok) toast("复制失败：系统拒绝了剪贴板访问", true);
+          }),
+        );
+      }
+      if (shift && !mod && !event.altKey && key === "Insert") {
+        return run(() => void this.pasteFromClipboard(id));
+      }
+      if (mod && shift && !event.altKey && key.toLowerCase() === "x") {
+        return run(() => {
+          const text = this.selectionText(id);
+          if (text) void this.pasteInto(id, text);
+        });
+      }
+      if (mod && shift && !event.altKey && key.toLowerCase() === "a") {
+        return run(() => this.selectAll(id));
+      }
+      // Ctrl+L 只在普通缓冲区接管：vim / less 这类全屏程序自己要用它重绘，
+      // 而且那边也没有「提示符行」可顶
+      if (mod && !shift && !event.altKey && key.toLowerCase() === "l") {
+        if (this.terms.get(id)?.term.buffer.active.type !== "normal") return true;
+        return run(() => this.clearScreen(id));
+      }
+      if (mod && shift && key === "ArrowLeft") {
+        return run(() => {
+          if (!this.jumpCommand(id, -1)) toast("已经到最早的一条命令了");
+        });
+      }
+      if (mod && shift && key === "ArrowRight") {
+        return run(() => {
+          if (!this.jumpCommand(id, 1)) toast("已经到最新一条命令了");
+        });
+      }
+      return true;
+    });
 
     // 原生右键菜单在终端里毫无用处（复制粘贴都有自己的实现），
     // 一律换成自定义菜单：位置就取鼠标落点。

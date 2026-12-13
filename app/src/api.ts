@@ -629,6 +629,23 @@ export function onSessionsIncoming(
   );
 }
 
+/**
+ * 这些会话的归属已经改到别的窗口了（本窗口是**源**）。
+ *
+ * 目标窗口靠 `sessions:incoming` 重建终端；源窗口必须靠这一条把本地标签摘掉。
+ * 前端搬运路径里其实已经先摘过一次了，但那次是「尽力而为」—— 只要有一次没走到
+ * （拖拽被系统取消、窗口失焦、dragend 没冒泡上来），归属已经变了而标签还在，
+ * 两边同时收 `ssh:data` 广播，看起来就是「同一个会话出现在两个窗口里」。
+ * 所以以广播为准，本地那次只当加速。
+ */
+export function onSessionsDeparted(
+  handler: (payload: { ids: string[]; target: string }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ ids: string[]; target: string }>("sessions:departed", (event) =>
+    handler(event.payload),
+  );
+}
+
 export function onMcpConfirm(handler: (req: ConfirmRequest) => void): Promise<UnlistenFn> {
   return listen<ConfirmRequest>("mcp:confirm", (event) => handler(event.payload));
 }

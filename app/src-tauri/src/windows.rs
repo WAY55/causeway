@@ -651,6 +651,14 @@ pub fn sessions_move(
         "sessions:incoming",
         json!({ "from": source, "tabs": tabs }),
     );
+    // 源窗口也必须知道这批会话已经不归自己了：目标窗口一接管就开始收 `ssh:data`，
+    // 源窗口的标签要是还留着，两个终端会同时往屏幕上刷同一份输出。
+    // 前端搬运路径已经先摘过一次标签，这条广播是**权威的那一份**（重复到达无副作用）。
+    let _ = state.app.emit_to(
+        &source,
+        "sessions:departed",
+        json!({ "ids": ids.clone(), "target": target }),
+    );
     Ok(())
 }
 

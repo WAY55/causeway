@@ -8,7 +8,7 @@
  * 拖出去之前的屏幕内容回放出来，然后照常接收全局的 `ssh:data`。
  */
 
-import { api, onSessionsIncoming, type Host } from "./api";
+import { api, onSessionsDeparted, onSessionsIncoming, type Host } from "./api";
 import { bindDropHint } from "./drag-hint";
 import { getPrefs, loadPrefs } from "./prefs";
 import { Sessions } from "./sessions";
@@ -102,6 +102,9 @@ export async function bootDetached(label: string): Promise<void> {
   await onSessionsIncoming(({ tabs }) => {
     void workspace.adoptSessions(tabs);
   }).catch(() => undefined);
+
+  // 这个窗口的标签被拖到别处：归属已改，本地标签按广播摘掉（搬空就自己关窗）
+  await onSessionsDeparted(({ ids }) => workspace.forgetSessions(ids)).catch(() => undefined);
 
   // 光标压在这个窗口上时亮起「松手就放到这里」
   bindDropHint(document.getElementById("drop-hint")!);

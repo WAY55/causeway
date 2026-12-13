@@ -39,25 +39,25 @@ export function openTerminalMenu(ctx: TerminalMenuContext): void {
   menu.innerHTML = `
     <div class="menu-head">${escapeHtml(record?.title ?? "会话")}</div>
     <button type="button" data-act="copy" ${hasSelection ? "" : "disabled"}>
-      ${icon("copy", 13)} 复制
+      ${icon("copy", 13)} 复制<span class="menu-accel">Shift+Del</span>
     </button>
     <button type="button" data-act="copy-command" ${command ? "" : "disabled"}>
       ${icon("play", 13)} 复制命令
     </button>
-    <button type="button" data-act="paste">${icon("paste", 13)} 粘贴</button>
+    <button type="button" data-act="paste">${icon("paste", 13)} 粘贴<span class="menu-accel">Shift+Ins</span></button>
     <button type="button" data-act="paste-selection" ${hasSelection ? "" : "disabled"}>
-      ${icon("import", 13)} 粘贴选中的文本
+      ${icon("import", 13)} 粘贴选中的文本<span class="menu-accel">Ctrl+Shift+X</span>
     </button>
-    <button type="button" data-act="select-all">${icon("selectAll", 13)} 全选</button>
+    <button type="button" data-act="select-all">${icon("selectAll", 13)} 全选<span class="menu-accel">Ctrl+Shift+A</span></button>
     <div class="menu-sep"></div>
     <button type="button" data-act="find">
       ${icon("search", 13)} 查找<span class="menu-accel">Ctrl+F</span>
     </button>
     <button type="button" data-act="prev-command" ${marks ? "" : "disabled"}>
-      ${icon("up", 13)} 转到上一个命令
+      ${icon("up", 13)} 转到上一个命令<span class="menu-accel">Ctrl+Shift+←</span>
     </button>
     <button type="button" data-act="next-command" ${marks ? "" : "disabled"}>
-      ${icon("down", 13)} 转到下一个命令
+      ${icon("down", 13)} 转到下一个命令<span class="menu-accel">Ctrl+Shift+→</span>
     </button>
     <div class="menu-sep"></div>
     <button type="button" data-act="color" ${hasSelection ? "" : "disabled"}>
@@ -68,7 +68,7 @@ export function openTerminalMenu(ctx: TerminalMenuContext): void {
       ${icon("eraser", 13)} 清空高亮${highlightCount ? `<span class="menu-accel">${highlightCount}</span>` : ""}
     </button>
     <div class="menu-sep"></div>
-    <button type="button" data-act="clear-screen">${icon("refresh", 13)} 清屏</button>
+    <button type="button" data-act="clear-screen">${icon("refresh", 13)} 清屏<span class="menu-accel">Ctrl+L</span></button>
     <button type="button" data-act="clear-all">${icon("trash", 13)} 全部清除</button>`;
 
   contextMenu(ctx.x, ctx.y, menu);

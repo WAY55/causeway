@@ -17,6 +17,7 @@ import {
   onHistoryChanged,
   onHostsChanged,
   onMcpConfirm,
+  onSessionsDeparted,
   onSessionsIncoming,
   type ConfirmRequest,
   type Host,
@@ -1182,6 +1183,9 @@ async function boot(): Promise<void> {
     await onSessionsIncoming(({ tabs }) => {
       void workspace.adoptSessions(tabs);
     });
+
+    // 主窗口的标签被拖去别的窗口：后端改完归属就广播，标签以这条为准摘掉
+    await onSessionsDeparted(({ ids }) => workspace.forgetSessions(ids));
 
     window.setInterval(() => {
       if (performance.now() > hoverUntil) showHint(false);

@@ -11,7 +11,7 @@
 
 import type { SearchAddon } from "@xterm/addon-search";
 
-import { api, type Host } from "./api";
+import { api, closeSelfWindow, type Host } from "./api";
 import { onBus } from "./bus";
 import { getPrefs } from "./prefs";
 import type { Sessions } from "./sessions";
@@ -560,6 +560,8 @@ export class Workspace {
       node.classList.add("is-dragging");
       event.dataTransfer?.setData("text/plain", key);
       if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+      // 告诉后端「有一次拖拽在路上」：其它窗口据此开始盯光标，准备接收落点
+      void api.dragBegin(tab.sessionIds).catch(() => undefined);
     });
 
     // 指针还在标签栏上就一律接下这次拖放：这样「栏内松手」一定能收到 drop，
@@ -595,9 +597,14 @@ export class Workspace {
       const handled = this.dropHandled;
       const canceled = this.dragCanceled;
       this.clearDragUi();
-      if (!source || handled || canceled) return;
-      // 剩下这一种：拖到标签栏以外松手，拆成独立窗口
-      if (this.mode === "main") void this.detachKey(source);
+      if (!source || handled || canceled) {
+        void api.dragEnd().catch(() => undefined);
+        return;
+      }
+      // 剩下这一种：拖到标签栏以外松手 —— 落在别的窗口上就移过去，
+      // 落在自己窗口的终端区或桌面空白处就拆成新窗口。
+      // 落点判定要在 drag:end 之前做：那一发会把「拖拽中」的标记清掉。
+      void this.settleOutsideDrop(source);
     });
 
     // Esc 取消拖拽时浏览器同样会发 dragend，用这个标记把它和「栏外松手」分开
@@ -889,13 +896,75 @@ export class Workspace {
   async detachKey(key: string): Promise<void> {
     const tab = this.findTab(key);
     if (!tab || tab.kind !== "term" || !tab.sessionIds.length) return;
-    if (this.mode !== "main") return;
 
     const ids = [...tab.sessionIds];
     const infos = ids
       .map((id) => this.sessions.get(id))
       .filter((info): info is NonNullable<typeof info> => Boolean(info));
 
+    this.removeTabLocally(key);
+    for (const id of ids) this.sessions.release(id);
+
+    try {
+      await api.detachedOpen(ids);
+    } catch (error) {
+      toast(`拆出独立窗口失败：${errorText(error)}`, true);
+      for (const info of infos) await this.sessions.adopt(info);
+      if (infos[0]) this.openTerminal(infos[0].id);
+      return;
+    }
+    this.closeIfEmpty();
+  }
+
+  /**
+   * 标签拖到标签栏以外松手。
+   *
+   * 关掉 OLE 拖放处理器后，拖到别的窗口上时那个窗口收不到任何 drop 事件，
+   * 只能反过来问系统光标压在谁身上：有别的 Causeway 窗口就把会话移过去，
+   * 没有（桌面空白 / 自己窗口的终端区）就拆成新窗口。
+   */
+  private async settleOutsideDrop(key: string): Promise<void> {
+    const target = await api.cursorWindow().catch(() => null);
+    void api.dragEnd().catch(() => undefined);
+    if (target) {
+      await this.moveKeyToWindow(key, target);
+      return;
+    }
+    await this.detachKey(key);
+  }
+
+  /**
+   * 把标签移交给另一个窗口（主窗口 ↔ 独立窗口、独立窗口之间）。
+   *
+   * 和拆窗同一条路子：本地先摘标签、释放终端（会话不关），后端改归属后由目标
+   * 窗口用 `session_replay` 重建终端。失败则原地把会话接回来，不留断口。
+   */
+  private async moveKeyToWindow(key: string, target: string): Promise<void> {
+    const tab = this.findTab(key);
+    if (!tab || tab.kind !== "term" || !tab.sessionIds.length) return;
+
+    const ids = [...tab.sessionIds];
+    const infos = ids
+      .map((id) => this.sessions.get(id))
+      .filter((info): info is NonNullable<typeof info> => Boolean(info));
+
+    this.removeTabLocally(key);
+    for (const id of ids) this.sessions.release(id);
+
+    try {
+      await api.sessionsMove(ids, target);
+    } catch (error) {
+      toast(`移动到另一个窗口失败：${errorText(error)}`, true);
+      for (const info of infos) await this.sessions.adopt(info);
+      if (infos[0]) this.openTerminal(infos[0].id);
+      return;
+    }
+    toast(target === "main" ? "会话已移到主窗口" : "会话已移到那个窗口");
+    this.closeIfEmpty();
+  }
+
+  /** 本地摘标签：不动后端会话，拆窗 / 跨窗口移交共用 */
+  private removeTabLocally(key: string): void {
     const index = this.tabs.findIndex((item) => item.key === key);
     this.tabs = this.tabs.filter((item) => item.key !== key);
     if (this.activeKey === key) {
@@ -906,16 +975,12 @@ export class Workspace {
     if (this.activeKey) this.mountActiveTab();
     else this.disposeView();
     this.emit();
+  }
 
-    for (const id of ids) this.sessions.release(id);
-
-    try {
-      await api.detachedOpen(ids);
-    } catch (error) {
-      toast(`拆出独立窗口失败：${errorText(error)}`, true);
-      for (const info of infos) await this.sessions.adopt(info);
-      if (infos[0]) this.openTerminal(infos[0].id);
-    }
+  /** 独立窗口把最后一个会话送走后自己收掉，别留个空壳窗口 */
+  private closeIfEmpty(): void {
+    if (this.mode !== "detached" || this.tabs.length) return;
+    void closeSelfWindow();
   }
 
   /**

@@ -5362,6 +5362,25 @@ body.is-locked .app {
   pointer-events: none;
 }
 
+/* 跨窗口拖标签：光标压在别的 Causeway 窗口上时亮起，告诉用户松手会落到这里 */
+.drop-hint {
+  position: fixed;
+  left: 50%;
+  top: calc(var(--topbar-h) + 44px);
+  transform: translateX(-50%);
+  z-index: 86;
+  padding: 7px 16px;
+  border-radius: 999px;
+  border: 1px dashed var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.2);
+  pointer-events: none;
+}
+
 /* ---------------------------------------------------------------- 独立窗口
  * 独立窗口复用同一套舞台，只是外壳更薄：一条细顶栏 + 状态栏。
  */

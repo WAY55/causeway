@@ -407,6 +407,21 @@ export const api = {
   setTabbarHit: (x: number, y: number, width: number, height: number) =>
     invoke<void>("set_tabbar_hit", { x, y, width, height }),
 
+  /* ---------------------------------------------------------------- 跨窗口拖标签
+   * OLE 拖放被关掉后，标签拖到别的窗口上时目标窗口收不到任何 drop 事件，
+   * 所以由源窗口在松手时问系统光标落在谁头上，再让后端交出归属。
+   */
+  /** 标签拖拽开始：后端记下源窗口并广播，其它窗口开始盯光标 */
+  dragBegin: (sessionIds: string[]) => invoke<void>("drag_begin", { sessionIds }),
+  dragEnd: () => invoke<void>("drag_end"),
+  /** 目标窗口轮询：这次拖拽的落点是不是我 */
+  dragOver: () => invoke<boolean>("drag_over"),
+  /** 松手瞬间光标下的另一个窗口（null = 没有别的窗口） */
+  cursorWindow: () => invoke<string | null>("cursor_window"),
+  /** 把会话移交给另一个窗口（main 或 detached-N） */
+  sessionsMove: (sessionIds: string[], target: string) =>
+    invoke<void>("sessions_move", { sessionIds, target }),
+
   /** ZMODEM：打开本地文件准备上传 */
   zmodemOpenRead: (path: string) => invoke<ZmodemFileInfo>("zmodem_open_read", { path }),
   /** 读下一块；返回 null 表示文件读完 */
@@ -546,6 +561,20 @@ export function onSessionGone(handler: (sessionId: string) => void): Promise<Unl
   return listen<{ sessionId: string }>("session:gone", (event) => handler(event.payload.sessionId));
 }
 
+/** 关掉当前窗口。
+ *
+ * 独立窗口把最后一个会话移走后窗口已无意义，自己收掉；后端在 Destroyed 里
+ * 只会关掉「仍登记在该窗口名下」的会话，移走的那些不受影响。
+ */
+export async function closeSelfWindow(): Promise<void> {
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().close();
+  } catch {
+    /* 浏览器 dev 环境没有窗口可关 */
+  }
+}
+
 /** 独立窗口被拖动后停稳（近似「松手」）：主窗口据此判断要不要收回会话 */
 export function onDetachedSettle(handler: (label: string) => void): Promise<UnlistenFn> {
   return listen<{ label: string }>("detached:settle", (event) => handler(event.payload.label));
@@ -565,10 +594,27 @@ export function onDetachedFolded(
   );
 }
 
+/** 有标签开始 / 结束拖拽（跨窗口）：目标窗口据此开关落点提示的轮询 */
+export function onSessionsDrag(
+  handler: (payload: { active: boolean; source: string }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ active: boolean; source: string }>("sessions:drag", (event) =>
+    handler(event.payload),
+  );
+}
+
+/** 别的窗口把会话交过来了：本窗口负责重建这些终端 */
+export function onSessionsIncoming(
+  handler: (payload: { from: string; sessions: string[] }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ from: string; sessions: string[] }>("sessions:incoming", (event) =>
+    handler(event.payload),
+  );
+}
+
 export function onMcpConfirm(handler: (req: ConfirmRequest) => void): Promise<UnlistenFn> {
   return listen<ConfirmRequest>("mcp:confirm", (event) => handler(event.payload));
 }
-
 /** 主机库被 MCP 工具改动（增/改/删）后，界面据此重新拉取列表 */
 export function onHostsChanged(
   handler: (change: { action: "add" | "update" | "delete"; id: string }) => void,

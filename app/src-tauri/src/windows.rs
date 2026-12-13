@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::json;
-use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 use crate::session;
 use crate::state::AppState;
@@ -49,6 +49,20 @@ struct Detached {
     settled: bool,
 }
 
+/// 正在进行中的标签拖拽。
+///
+/// 关掉 OLE 拖放处理器之后，标签拖拽只活在源窗口的 webview 里：拖到别的窗口上，
+/// 那个窗口收不到任何 drag 事件。所以跨窗口落点只能由后端按**系统光标位置**判定，
+/// 这条记录就是「现在有一次拖拽」的全局标记。
+struct DragMark {
+    /// 发起拖拽的窗口 label
+    source: String,
+    since: Instant,
+}
+
+/// 拖拽标记的保鲜期：源窗口异常退出时收不到 drag:end，靠它自动作废。
+const DRAG_STALE_AFTER: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 pub struct DetachBook {
     windows: HashMap<String, Detached>,
@@ -59,6 +73,8 @@ struct DetachState {
     book: DetachBook,
     /// 停稳探测线程只起一次
     watching: AtomicBool,
+    /// 当前进行中的标签拖拽（跨窗口判定用）
+    drag: Option<DragMark>,
 }
 
 /// 放在 `AppState` 里。用独立的锁：窗口操作不该和主机库/会话表的锁互相等待。
@@ -73,6 +89,7 @@ impl Default for DetachHub {
             inner: Mutex::new(DetachState {
                 book: DetachBook::default(),
                 watching: AtomicBool::new(false),
+                drag: None,
             }),
             seq: AtomicUsize::new(0),
         }
@@ -403,5 +420,178 @@ pub fn detached_hover_main(state: State<'_, Arc<AppState>>, label: Option<String
     let right = left + rect.w * scale;
     let bottom = top + rect.h * scale;
     cursor.x >= left && cursor.x <= right && cursor.y >= top && cursor.y <= bottom
+}
+
+// ---------------------------------------------------------------- 跨窗口拖拽
+
+/// 光标下另一个 Causeway 窗口的 label（main 或 detached-N），不含调用者自己。
+///
+/// 关掉 OLE 拖放后，标签可以跨窗口拖，但目标窗口收不到 drop 事件 —— 谁被丢中
+/// 只能由源窗口在松手时问系统光标位置。多个窗口重叠时按「独立窗口优先、后建
+/// 更优先」挑：独立窗口都是在主窗口之后建的，用户拖起来的那块也在最上层，
+/// 这个顺序与 z 轴基本一致。
+fn window_at_cursor(
+    app: &tauri::AppHandle,
+    cursor: tauri::PhysicalPosition<f64>,
+    skip: &str,
+) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for (label, window) in app.webview_windows() {
+        if label == skip {
+            continue;
+        }
+        if !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+            continue;
+        };
+        let inside = cursor.x >= pos.x as f64
+            && cursor.x <= (pos.x + size.width as i32) as f64
+            && cursor.y >= pos.y as f64
+            && cursor.y <= (pos.y + size.height as i32) as f64;
+        if !inside {
+            continue;
+        }
+        let rank = if label == "main" {
+            0
+        } else {
+            // detached-N：序号越大越晚创建，通常也压在上面
+            1 + label
+                .rsplit('-')
+                .next()
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+        match best.as_ref() {
+            Some((current, _)) if *current >= rank => {}
+            _ => best = Some((rank, label.clone())),
+        }
+    }
+    best.map(|(_, label)| label)
+}
+
+/// 标签拖拽开始：记下源窗口，并广播给所有窗口，让它们开始盯着光标。
+#[tauri::command]
+pub fn drag_begin(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    session_ids: Vec<String>,
+) -> Result<(), String> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let source = window.label().to_string();
+    {
+        let mut hub = state.detach.inner.lock().map_err(|e| e.to_string())?;
+        hub.drag = Some(DragMark {
+            source: source.clone(),
+            since: Instant::now(),
+        });
+    }
+    let _ = state
+        .app
+        .emit("sessions:drag", json!({ "active": true, "source": source }));
+    Ok(())
+}
+
+/// 拖拽结束（松手或 Esc）：清掉标记，所有窗口收起落点提示。
+#[tauri::command]
+pub fn drag_end(state: State<'_, Arc<AppState>>) {
+    if let Ok(mut hub) = state.detach.inner.lock() {
+        hub.drag = None;
+    }
+    let _ = state
+        .app
+        .emit("sessions:drag", json!({ "active": false, "source": "" }));
+}
+
+/// 这次拖拽的落点是不是我这个窗口（目标窗口轮询它来决定要不要亮提示）。
+#[tauri::command]
+pub fn drag_over(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> bool {
+    {
+        let Ok(hub) = state.detach.inner.lock() else {
+            return false;
+        };
+        match &hub.drag {
+            Some(mark) if mark.since.elapsed() < DRAG_STALE_AFTER => {
+                if mark.source == window.label() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    let Ok(cursor) = state.app.cursor_position() else {
+        return false;
+    };
+    match window_at_cursor(&state.app, cursor, window.label()) {
+        Some(label) => label == window.label(),
+        None => false,
+    }
+}
+
+/// 松手瞬间：光标下的另一个窗口是哪个（null = 没有别的窗口，应该拆新窗口）。
+#[tauri::command]
+pub fn cursor_window(window: WebviewWindow, state: State<'_, Arc<AppState>>) -> Option<String> {
+    let cursor = state.app.cursor_position().ok()?;
+    window_at_cursor(&state.app, cursor, window.label())
+}
+
+/// 把一个窗口里的会话移交给另一个窗口：先改后端归属，再通知目标窗口重建终端，
+/// 源窗口随后自己摘标签（不关会话）。
+///
+/// 归属必须先改：独立窗口被关掉时后端会把「还登记在它名下」的会话一起杀掉，
+/// 先摘记录才不会把刚移到别处的会话连坐。
+#[tauri::command]
+pub fn sessions_move(
+    window: WebviewWindow,
+    state: State<'_, Arc<AppState>>,
+    session_ids: Vec<String>,
+    target: String,
+) -> Result<(), String> {
+    let source = window.label().to_string();
+    if target == source {
+        return Ok(());
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for id in session_ids {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+
+    {
+        let mut hub = state.detach.inner.lock().map_err(|e| e.to_string())?;
+        if target != "main" && !hub.book.windows.contains_key(&target) {
+            return Err("目标窗口已经关闭".into());
+        }
+        if let Some(item) = hub.book.windows.get_mut(&source) {
+            item.sessions.retain(|id| !ids.contains(id));
+        }
+        if let Some(item) = hub.book.windows.get_mut(&target) {
+            for id in &ids {
+                if !item.sessions.contains(id) {
+                    item.sessions.push(id.clone());
+                }
+            }
+        }
+    }
+
+    // 会话落到哪个窗口，就把哪个窗口抬到前面，否则用户会以为「拖丢了」
+    if let Some(win) = state.app.get_webview_window(&target) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    let _ = state.app.emit_to(
+        &target,
+        "sessions:incoming",
+        json!({ "from": source, "sessions": ids }),
+    );
+    Ok(())
 }
 

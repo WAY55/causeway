@@ -17,12 +17,14 @@ import {
   onHistoryChanged,
   onHostsChanged,
   onMcpConfirm,
+  onSessionsIncoming,
   type ConfirmRequest,
   type Host,
 } from "./api";
 import { emitBus, onBus } from "./bus";
 import type { AppContext } from "./context";
 import { installDesktopBehaviors } from "./desktop";
+import { bindDropHint } from "./drag-hint";
 import { Layout } from "./layout";
 import {
   initLock,
@@ -104,6 +106,9 @@ app.innerHTML = `
   <div class="body" id="body"></div>
   <div class="detach-hint" id="detach-hint" hidden>
     松开鼠标，把独立窗口里的会话收回标签栏
+  </div>
+  <div class="drop-hint" id="drop-hint" hidden>
+    松开鼠标，把这些会话放到这个窗口
   </div>
   <footer class="statusbar">
     <div class="status-active" id="status-active"></div>
@@ -1136,6 +1141,9 @@ async function boot(): Promise<void> {
     /* 事件桥不可用时静默降级：下一次终端命令回包仍会带全量快照 */
   }
 
+  // 别的窗口拖进来的会话：光标压在主窗口上时亮提示，松手就落到这里
+  bindDropHint(document.getElementById("drop-hint")!);
+
   // 独立窗口 ↔ 主窗口：拖动期间亮起落点提示，松手且落在标签栏上就把会话收回来
   try {
     const hint = document.getElementById("detach-hint")!;
@@ -1167,6 +1175,11 @@ async function boot(): Promise<void> {
     });
 
     await onDetachedFolded(({ sessions: ids }) => {
+      void workspace.adoptSessions(ids);
+    });
+
+    // 独立窗口把会话拖到主窗口上松手：归属已由后端交过来，这里重建终端
+    await onSessionsIncoming(({ sessions: ids }) => {
       void workspace.adoptSessions(ids);
     });
 

@@ -8,7 +8,8 @@
  * 拖出去之前的屏幕内容回放出来，然后照常接收全局的 `ssh:data`。
  */
 
-import { api, type Host } from "./api";
+import { api, onSessionsIncoming, type Host } from "./api";
+import { bindDropHint } from "./drag-hint";
 import { getPrefs, loadPrefs } from "./prefs";
 import { Sessions } from "./sessions";
 import { applyTheme } from "./theme";
@@ -33,6 +34,9 @@ export async function bootDetached(label: string): Promise<void> {
     </header>
     <div class="body">
       <div class="stage" id="detached-stage"></div>
+    </div>
+    <div class="drop-hint" id="drop-hint" hidden>
+      松开鼠标，把这些会话放到这个窗口
     </div>
     <footer class="statusbar">
       <div class="status-active" id="detached-status"></div>
@@ -91,6 +95,15 @@ export async function bootDetached(label: string): Promise<void> {
     // 后端会广播 detached:folded，主窗口收到后把这些会话收回标签栏
     void api.detachedFold(label).catch((error) => toast(errorText(error), true));
   });
+
+  // 别的窗口（主窗口或另一个独立窗口）把会话拖进来松手：归属已在后端改好，
+  // 这里只负责重建终端；重建后 ownershipReady 的回写会把归属同步一致
+  await onSessionsIncoming(({ sessions: ids }) => {
+    void workspace.adoptSessions(ids);
+  }).catch(() => undefined);
+
+  // 光标压在这个窗口上时亮起「松手就放到这里」
+  bindDropHint(document.getElementById("drop-hint")!);
 
   window.addEventListener("resize", () => workspace.refitActive());
 

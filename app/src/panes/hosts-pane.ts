@@ -9,8 +9,9 @@
  * 右键新增/改名/删除都在这里；分组本身的数据在 `stores/groups.ts`，
  * 写盘与「主机 group 字段、分组级权限一并改写」由 Rust 侧完成。
  *
- * 右键分两路：分组头弹分组菜单，主机行弹与行尾「工具 / 编辑」同一份主机菜单，
- * 两者都只在行内就地弹出，不抢选中态、也不改变单击即开会话的语义。
+ * 右键分两路：分组头弹分组菜单，主机行弹主机菜单（会话 / 命令 / SFTP / 隧道 / 编辑 …）。
+ * 主机行本身不带常驻按钮，一切都从右键菜单进，行内只有头像、名称与角标，
+ * 单击即开会话的语义保持不变。
  *
  * 行尾的小角标是这台主机当前在线的会话数：会话列表撤掉之后，
  * 「哪台机器还连着」仍然能一眼看见，不必去数标签。
@@ -113,7 +114,7 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
     const open = online.get(host.id) ?? 0;
     return `
       <div class="host-row" data-host="${escapeHtml(host.id)}" draggable="true"
-           style="padding-left:${8 + depth * INDENT}px" title="单击新建会话 · 可拖到别的分组">
+           style="padding-left:${8 + depth * INDENT}px" title="单击新建会话 · 右键打开菜单 · 可拖到别的分组">
         <span class="avatar">${escapeHtml(initials(host.name))}</span>
         <div class="row-main">
           <div class="row-title">${escapeHtml(host.name)}</div>
@@ -129,10 +130,6 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
             ? `<span class="host-prod" title="生产环境主机">生产</span>`
             : ""
         }
-        <div class="row-actions">
-          <button type="button" class="icon-btn" data-act="connect" title="新建会话">${icon("terminal", 14)}</button>
-          <button type="button" class="icon-btn" data-act="tools" title="工具 / 编辑">${icon("right", 13)}</button>
-        </div>
       </div>`;
   }
 
@@ -532,11 +529,8 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
     const host = hostById(hostRow.dataset.host as string);
     if (!host) return;
 
-    if (action?.dataset.act === "tools") {
-      openToolMenu(host, action);
-      return;
-    }
-    // 单击 / 「新建会话」都开一个新会话（同一主机允许多开）
+    // 主机行不再有常驻按钮：单击就开新会话（同一主机允许多开），
+    // 工具 / 编辑 / 复制 / 删除只从右键菜单进（见下方 contextmenu）
     void ctx.openSession(host);
   });
 
@@ -573,7 +567,7 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
       return;
     }
     if (hostRow) {
-      // 与行尾「工具 / 编辑」按钮同一个菜单，也和分组右键的交互对齐
+      // 主机行的全部操作（会话 / 工具 / 复制 / 编辑 / 导出 / 删除）只从这里进
       event.preventDefault();
       const host = hostById(hostRow.dataset.host as string);
       if (!host) return;

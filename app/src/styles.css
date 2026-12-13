@@ -2124,8 +2124,8 @@ body.pane-dragging * {
 }
 
 /* 生产环境主机标记：列表里的小红签，和在线会话数并排但不抢宽度。
- * 位置靠「贴住 row-actions（占位恒定）左边」来锁定：模板里必须先渲染 host-live
- * 再渲染 host-prod，否则在线会话数会把红签往左挤，各行红签就错开了。 */
+ * 红签固定贴住行右边缘（主机行已无常驻按钮）：模板里必须先渲染 host-live
+ * 再渲染 host-prod，让宽度会变的在线会话数在左、红签在右，否则各行红签会错开。 */
 .host-prod {
   display: flex;
   align-items: center;
@@ -2185,7 +2185,7 @@ body.pane-dragging * {
   transition: opacity var(--dur) ease;
 }
 
-.host-row:hover .row-actions,
+/* 主机行不再有常驻按钮，操作全在右键菜单里 */
 .cmd-row:hover .row-actions,
 .snippet-card:hover .row-actions {
   opacity: 1;

@@ -97,3 +97,19 @@ xterm 实例活在窗口的 JS 上下文里，DOM 节点无法跨窗口搬运。
 - 不做逐字符镜像同步，也不做「只在部分会话执行」的勾选。
 - 独立窗口里不提供「新建会话」（没有主机选择流程），需要新会话请回主窗口。
 - 独立窗口之间不互相拖拽标签；只支持「主窗口 ↔ 独立窗口」。
+
+## 6. 实现前提（踩过的坑）
+
+**Windows 上必须关掉 Tauri 的原生拖放处理器**，否则整套标签拖拽一行都不会触发：
+
+- `tauri.conf.json` 主窗口 `"dragDropEnabled": false`；
+- 运行时创建的独立窗口在 `WebviewWindowBuilder` 上 `.disable_drag_drop_handler()`。
+
+原因：这个处理器在 Windows 上接管 OLE 拖放，webview 里的 HTML5 drag & drop 连
+`dragstart` 都不会发出——表现就是「拖拽完全没反应」。本项目不用 Tauri 的「文件拖进窗口」
+事件（SFTP 上传走文件对话框），所以关掉没有损失；将来若要支持拖文件进窗口，
+直接用 webview 内的 HTML5 `DataTransfer.files` 即可。
+
+另外，WebView2 拖到窗口外松手时**不一定**发 `relatedTarget` 为空的 `dragleave`，
+所以「拖出成窗」在 `dragend` 后还会调一次 `cursor_outside_main`，用系统光标位置兜底判定
+（留 8 物理像素余量，贴边松手不算拖出）。

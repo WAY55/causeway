@@ -110,6 +110,9 @@ pub async fn detached_open(
         .inner_size(980.0, 660.0)
         .min_inner_size(560.0, 380.0)
         .position(x, y)
+        // Windows 上这个 handler 会接管 OLE 拖放，网页里的 HTML5 drag & drop
+        // 连 dragstart 都不发 —— 标签拖拽（合并分组 / 拖出成窗）全靠它，必须关掉。
+        .disable_drag_drop_handler()
         .build()
         .map_err(|e| format!("创建独立窗口失败：{e}"))?;
 
@@ -400,4 +403,34 @@ pub fn detached_hover_main(state: State<'_, Arc<AppState>>, label: Option<String
     let right = left + rect.w * scale;
     let bottom = top + rect.h * scale;
     cursor.x >= left && cursor.x <= right && cursor.y >= top && cursor.y <= bottom
+}
+
+/// 松手瞬间光标是不是已经在主窗口外了。
+///
+/// WebView2 里把标签拖出窗口时，`dragend` 未必伴随 `relatedTarget` 为空的
+/// `dragleave`，光靠前端标记会把「拖出窗口」误判成普通取消。松手后立刻问一次
+/// 系统光标位置最可靠。留 8 物理像素的余量：贴着窗口边缘松手不算拖出，
+/// 免得手滑一下就掉出个新窗口。
+#[tauri::command]
+pub fn cursor_outside_main(state: State<'_, Arc<AppState>>) -> bool {
+    const SLACK: f64 = 8.0;
+
+    let Ok(cursor) = state.app.cursor_position() else {
+        return false;
+    };
+    let Some(main) = state.app.get_webview_window("main") else {
+        return false;
+    };
+    // 最小化 / 隐藏时 outer_position 没意义，判否（不要因为窗口不在就弹窗）
+    if main.is_minimized().unwrap_or(false) || !main.is_visible().unwrap_or(true) {
+        return false;
+    }
+    let (Ok(pos), Ok(size)) = (main.outer_position(), main.outer_size()) else {
+        return false;
+    };
+    let left = pos.x as f64 - SLACK;
+    let top = pos.y as f64 - SLACK;
+    let right = pos.x as f64 + size.width as f64 + SLACK;
+    let bottom = pos.y as f64 + size.height as f64 + SLACK;
+    cursor.x < left || cursor.x > right || cursor.y < top || cursor.y > bottom
 }

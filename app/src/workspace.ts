@@ -571,13 +571,23 @@ export class Workspace {
 
     strip.addEventListener("dragend", () => {
       const source = this.dragKey;
-      // 「拖出窗口」只认窗口级的拖离信号：拖拽期间指针离开 webview 时
-      // document 会收到 relatedTarget 为空的 dragleave。不用坐标判断，
-      // 因为按 Esc 取消拖拽时坐标也可能是 0，会把标签误弹成窗口。
+      // 「拖出窗口」先看窗口级的拖离信号：拖拽期间指针离开 webview 时
+      // document 会收到 relatedTarget 为空的 dragleave。
       const outside = this.dragOutside;
       this.clearDragUi();
-      if (!source || !outside) return;
-      if (this.mode === "main") void this.detachKey(source);
+      if (!source || this.mode !== "main") return;
+      if (outside) {
+        void this.detachKey(source);
+        return;
+      }
+      // WebView2 里拖到窗口外松手经常没有 dragleave（尤其指针直接从窗口边缘滑出去），
+      // 标记不一定置得上。松手后问一次系统光标位置，比拿 dragend 坐标猜靠谱。
+      void api
+        .cursorOutsideMain()
+        .then((out) => {
+          if (out) void this.detachKey(source);
+        })
+        .catch(() => undefined);
     });
 
     // 窗口级进出：进窗口（任意位置的 dragover）→ 重置；离开文档 → 标记拖出

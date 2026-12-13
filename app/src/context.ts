@@ -11,6 +11,11 @@ export interface AppContext {
   getHosts(): Host[];
   reloadHosts(): Promise<void>;
   openSession(host: Host): Promise<void>;
+  /**
+   * 打开某个主机分组（含子分组）的全部连接，并把它们放进同一个标签分组。
+   * `sync` 为真时同时开启该分组的命令同步。
+   */
+  openGroupSessions(groupPath: string, sync: boolean): Promise<void>;
   openTool(hostId: string, tool: ToolKey): void;
   openSettings(): void;
   /** preset.group 用来从分组的右键菜单里「在此分组新建主机」 */

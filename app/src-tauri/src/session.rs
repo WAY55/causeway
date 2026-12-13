@@ -54,11 +54,25 @@ pub fn list(state: &Arc<AppState>) -> Vec<SessionInfo> {
 }
 
 /// 关闭一个会话：先从注册表摘除，再通知终端线程退出。
+///
+/// 会话可能同时挂在多个窗口的标签栏里（标签拖出成独立窗口后两边都认识它），
+/// 所以这里要广播 `session:gone`：主动关闭的那一侧已经自己移除了标签，
+/// 其余窗口收到后把幽灵标签收掉。没有删掉记录就不算关闭，避免重复广播。
 pub fn close(state: &Arc<AppState>, session_id: &str) {
     if let Some(handle) = state.shells.lock().unwrap().remove(session_id) {
         let _ = handle.tx.send(ShellCmd::Close);
     }
-    state.sessions.lock().unwrap().retain(|s| s.id != session_id);
+    let removed = {
+        let mut sessions = state.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|s| s.id != session_id);
+        before != sessions.len()
+    };
+    if removed {
+        let _ = state
+            .app
+            .emit("session:gone", json!({ "sessionId": session_id }));
+    }
 }
 
 /// 关闭某主机的全部会话（删除主机时使用）。

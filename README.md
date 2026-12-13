@@ -23,6 +23,15 @@ MCP（Model Context Protocol）服务，供 opencode 等 AI 客户端调用。
   主机密钥与用户密钥支持 ed25519 / ECDSA / RSA（rsa-sha2-256/512），
   会话加密支持 chacha20-poly1305、AES-GCM 与 AES-CTR。
 - 终端：远端 PTY（`xterm-256color`），xterm.js 渲染，支持滚动、复制粘贴、窗口尺寸同步。
+- 会话标签与分组：所有会话像浏览器页签一样并行挂在标签栏。把标签拖到另一个标签上即合并成
+  **会话分组**（组头点开菜单可改名、解散、关闭整组）；同一分组可开启**命令同步**——
+  在任一会话里按回车，该行命令同时发给组内其余会话（按行同步，不逐字符镜像：避免各会话
+  readline 状态互相干扰，也不会把口令输错到别的机器上）。
+- 独立窗口：把标签拖出主窗口，或右键「在独立窗口中打开」，会话就变成真正的 OS 窗口。
+  SSH 连接始终挂在后端不会断，新窗口用后端输出缓冲回放补齐屏幕内容；把独立窗口拖回
+  主窗口标签栏（松手时会出现提示）或点「收回主窗口」，会话回到标签栏。
+- 分组批量连接：主机窗格的分组右键可「打开全部连接」，一次连上该分组（含子分组）的所有主机，
+  并放进同一个会话分组；「打开并开启命令同步」连上即进入同步状态。
 - 命令：一次性非交互执行，展示 stdout/stderr、退出码、耗时、超时与截断标记。
 - SFTP：目录浏览、上传、下载、新建目录、递归删除。
 - 隧道：本地端口转发（`127.0.0.1:本地 -> 目标主机:端口`），每个连接独立 SSH 通道。
@@ -184,13 +193,18 @@ app/
   assets/                 图标源文件（appicon.png、causeway.ico）
   tools/                  图标生成脚本、假 SSH 服务器
   src/                    前端（TypeScript，原生 DOM + xterm.js）
+    entry.ts              入口分流：主窗口 / 独立窗口（?detached=<label>）
+    main.ts               应用外壳、菜单栏、标签工作区接线
+    detached.ts           独立窗口外壳（只有标签栏 + 终端舞台）
     api.ts                Tauri 命令与事件封装
-    main.ts               应用外壳、侧栏、标签页
+    workspace.ts          标签栏、分组、拖拽拆窗 / 收编
+    sessions.ts           会话池与 xterm 实例（含输出回放）
     views/                主机列表 / 编辑、终端、命令、SFTP、隧道、设置
   src-tauri/
     src/
       lib.rs              启动、状态注入、命令注册
       commands.rs         前端可调用的命令
+      windows.rs          独立窗口：建窗、会话归属、拖回标签栏判定
       paths.rs model.rs store.rs secret.rs log.rs error.rs state.rs
       perm.rs             权限等级 / 三级继承 / 命令黑名单（含单测）
       ssh/conn.rs         连接、known_hosts、认证

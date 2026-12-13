@@ -184,6 +184,12 @@ export interface SessionInfo {
   message: string;
 }
 
+/** 一个独立窗口，以及它当前显示的会话 */
+export interface DetachedView {
+  label: string;
+  sessions: string[];
+}
+
 export type HistorySource = "terminal" | "exec" | "snippet" | "mcp";
 
 export interface HistoryEntry {
@@ -383,6 +389,23 @@ export const api = {
   shellClose: (sessionId: string) => invoke<void>("shell_close", { sessionId }),
   /** 后端还没写进 pty 的字节数（ZMODEM 上传做背压用） */
   shellPending: (sessionId: string) => invoke<number>("shell_pending", { sessionId }),
+  /** 会话最近一段终端输出（base64）：独立窗口重建终端时回放用 */
+  sessionReplay: (sessionId: string) => invoke<string>("session_replay", { sessionId }),
+
+  /* ---------------------------------------------------------------- 独立窗口
+   * 标签拖出成真窗口：后端建窗并记住该窗口持有哪些会话；
+   * 拖回主窗口时用 fold 把归属交回来，窗口随之关闭（会话不断）。
+   */
+  detachedOpen: (sessionIds: string[]) => invoke<string>("detached_open", { sessionIds }),
+  detachedSetSessions: (label: string, sessionIds: string[]) =>
+    invoke<void>("detached_set_sessions", { label, sessionIds }),
+  detachedList: () => invoke<DetachedView[]>("detached_list"),
+  detachedFold: (label: string) => invoke<string[]>("detached_fold", { label }),
+  /** 光标是否正落在主窗口标签栏上（拖动独立窗口时的落点提示） */
+  detachedHoverMain: (label?: string) => invoke<boolean>("detached_hover_main", { label: label ?? null }),
+  /** 主窗口上报标签栏矩形（CSS 像素，相对 webview 视口） */
+  setTabbarHit: (x: number, y: number, width: number, height: number) =>
+    invoke<void>("set_tabbar_hit", { x, y, width, height }),
 
   /** ZMODEM：打开本地文件准备上传 */
   zmodemOpenRead: (path: string) => invoke<ZmodemFileInfo>("zmodem_open_read", { path }),
@@ -515,6 +538,30 @@ export function onSessionStatus(
   return listen<{ sessionId: string; status: SessionStatus; message: string; session?: SessionInfo }>(
     "session:status",
     (event) => handler(event.payload),
+  );
+}
+
+/** 会话被关闭（可能是另一个窗口关的）：所有窗口都该把标签收掉 */
+export function onSessionGone(handler: (sessionId: string) => void): Promise<UnlistenFn> {
+  return listen<{ sessionId: string }>("session:gone", (event) => handler(event.payload.sessionId));
+}
+
+/** 独立窗口被拖动后停稳（近似「松手」）：主窗口据此判断要不要收回会话 */
+export function onDetachedSettle(handler: (label: string) => void): Promise<UnlistenFn> {
+  return listen<{ label: string }>("detached:settle", (event) => handler(event.payload.label));
+}
+
+/** 独立窗口正在被拖动（节流后的心跳）：主窗口据此提前亮起落点提示 */
+export function onDetachedMoving(handler: (label: string) => void): Promise<UnlistenFn> {
+  return listen<{ label: string }>("detached:moving", (event) => handler(event.payload.label));
+}
+
+/** 独立窗口的会话已交回主窗口（窗口正在关闭），主窗口负责重建标签 */
+export function onDetachedFolded(
+  handler: (payload: { label: string; sessions: string[] }) => void,
+): Promise<UnlistenFn> {
+  return listen<{ label: string; sessions: string[] }>("detached:folded", (event) =>
+    handler(event.payload),
   );
 }
 

@@ -1,9 +1,10 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -127,6 +128,30 @@ pub struct ShellHandle {
     /// 剩下的留在队列里等下一轮。前端（ZMODEM 上传）据此做背压，
     /// 否则几 GB 的文件会整块堆在这个队列里。
     pub pending: Arc<AtomicUsize>,
+    /// 最近的终端输出（环形，见 `OUTPUT_KEEP`）。
+    ///
+    /// 终端实例只活在窗口的 JS 里：把标签拖成独立窗口时没法搬 DOM，
+    /// 新窗口要重建 xterm，就得靠这段缓冲把「拖出去之前屏幕上的内容」
+    /// 补回来，否则拖出去的瞬间就剩一片空白。
+    pub output: Arc<Mutex<VecDeque<u8>>>,
+}
+
+/// 回放缓冲上限。终端默认滚动 1 万行，80 列 × 1 万行约 800KB，
+/// 取 1MB 足够覆盖一屏历史，又不会因为多开会话把内存吃光。
+pub const OUTPUT_KEEP: usize = 1024 * 1024;
+
+/// 把一段输出记进回放缓冲，超出上限时从头部裁掉。
+///
+/// 裁掉的位置可能落在一个多字节字符中间：回放时前端用 TextDecoder 解码，
+/// 至多在最老的一行头部出现一个替换字符，比丢掉整段输出划算。
+fn remember(output: &Arc<Mutex<VecDeque<u8>>>, chunk: &[u8]) {
+    if let Ok(mut buf) = output.lock() {
+        buf.extend(chunk.iter().copied());
+        let extra = buf.len().saturating_sub(OUTPUT_KEEP);
+        if extra > 0 {
+            buf.drain(..extra);
+        }
+    }
 }
 
 /// 启动交互式终端线程。
@@ -147,10 +172,22 @@ where
     let (tx, rx) = mpsc::channel::<ShellCmd>();
     let pending = Arc::new(AtomicUsize::new(0));
     let queue = pending.clone();
+    let output = Arc::new(Mutex::new(VecDeque::new()));
+    let buffer = output.clone();
     let id = session_id.clone();
     thread::spawn(move || {
         let notify = |status: &str, message: &str| on_state(status, message);
-        if let Err(e) = run_shell(&app, &session_id, &target, cols, rows, rx, queue, &notify) {
+        if let Err(e) = run_shell(
+            &app,
+            &session_id,
+            &target,
+            cols,
+            rows,
+            rx,
+            queue,
+            buffer,
+            &notify,
+        ) {
             log_error!("终端 {session_id} 结束: {e}");
             notify("closed", &e.to_string());
             let _ = app.emit(
@@ -166,7 +203,11 @@ where
         );
     });
     log_info!("终端已启动: {id}");
-    ShellHandle { tx, pending }
+    ShellHandle {
+        tx,
+        pending,
+        output,
+    }
 }
 
 fn run_shell(
@@ -177,6 +218,7 @@ fn run_shell(
     rows: u32,
     rx: mpsc::Receiver<ShellCmd>,
     pending: Arc<AtomicUsize>,
+    output: Arc<Mutex<VecDeque<u8>>>,
     notify: &dyn Fn(&str, &str),
 ) -> AppResult<()> {
     let session = open_session(target)?;
@@ -206,6 +248,9 @@ fn run_shell(
                 }
                 Ok(n) => {
                     idle = false;
+                    // 先记回放缓冲再广播：新窗口 attach 时拿到的快照与
+                    // 之后实时收到的数据不会漏掉也不会重复
+                    remember(&output, &buf[..n]);
                     let _ = app.emit(
                         "ssh:data",
                         json!({ "sessionId": session_id, "data": b64(&buf[..n]) }),

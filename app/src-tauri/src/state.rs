@@ -10,6 +10,7 @@ use crate::groups::GroupBook;
 use crate::model::{HistoryEntry, Host, SessionInfo, Settings, Snippet, TunnelInfo};
 use crate::ssh::svc::{ShellHandle, SftpHandle, TunnelHandle};
 use crate::ssh::elevated::ElevatedHandle;
+use crate::windows::DetachHub;
 
 /// 解锁口令的失败计数与冷却。
 ///
@@ -47,6 +48,8 @@ pub struct AppState {
     pub snippets: Mutex<Vec<Snippet>>,
     /// 界面状态（主题、窗格布局与尺寸），结构由前端定义
     pub ui: Mutex<serde_json::Value>,
+    /// 独立窗口 ↔ 会话的归属表，见 `windows.rs`
+    pub detach: DetachHub,
 }
 
 impl AppState {
@@ -69,6 +72,7 @@ impl AppState {
             history: Mutex::new(Vec::new()),
             snippets: Mutex::new(Vec::new()),
             ui: Mutex::new(serde_json::Value::Null),
+            detach: DetachHub::default(),
         }
     }
 

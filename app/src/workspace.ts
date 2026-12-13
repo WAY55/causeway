@@ -11,7 +11,7 @@
 
 import type { SearchAddon } from "@xterm/addon-search";
 
-import type { Host } from "./api";
+import { api, type Host } from "./api";
 import { onBus } from "./bus";
 import { getPrefs } from "./prefs";
 import type { Sessions } from "./sessions";
@@ -33,20 +33,37 @@ export const TOOL_META: Record<ToolKey, { label: string; icon: string }> = {
 /** 分屏方向：row = 左右并排，column = 上下堆叠 */
 export type SplitDir = "row" | "column";
 
+/**
+ * 标签分组。
+ *
+ * 分组只活在标签栏里（会话关了组自然散掉），不落盘：它描述的是「这次
+ * 工作怎么摆」，不是主机配置。`sync` 是组级的命令同步开关。
+ */
+interface TabGroup {
+  id: string;
+  name: string;
+  /** 0–5，对应 styles.css 里的组色板 */
+  color: number;
+  sync: boolean;
+}
+
 type TermTab = {
   key: string;
   kind: "term";
   /** 最多两个会话：[主屏, 拆分屏] */
   sessionIds: string[];
   split: SplitDir;
+  group?: string;
 };
 
-type ToolTab = { key: string; kind: "tool"; hostId: string; tool: ToolKey };
-type SettingsTab = { key: string; kind: "settings" };
+type ToolTab = { key: string; kind: "tool"; hostId: string; tool: ToolKey; group?: string };
+type SettingsTab = { key: string; kind: "settings"; group?: string };
 
 type Tab = TermTab | ToolTab | SettingsTab;
 
 const SETTINGS_KEY = "settings";
+
+const GROUP_COLORS = 6;
 
 export class Workspace {
   private tabs: Tab[] = [];
@@ -59,6 +76,18 @@ export class Workspace {
   private closingPane = false;
   /** 每个终端标签的分屏容器 */
   private termViews = new Map<string, HTMLElement>();
+
+  /** 标签分组（顺序无关，标签通过 `group` 字段归属） */
+  private groups = new Map<string, TabGroup>();
+  private groupSeq = 0;
+  /** 正在被拖动的标签 key（拖拽合并 / 拖出成窗口共用） */
+  private dragKey: string | null = null;
+  /** 本轮拖拽是否已经把指针拖出了窗口：松手时据此弹成独立窗口 */
+  private dragOutside = false;
+  /** 拖拽期间被推迟的重绘（重绘会重建标签 DOM，把正在拖的元素换掉） */
+  private renderPending = false;
+  /** 主窗口还是独立窗口：独立窗口不提供「新建会话」，但保留标签栏 */
+  private mode: "main" | "detached";
 
   private tabsEl!: HTMLElement;
   private tabbarEl!: HTMLElement;
@@ -81,12 +110,22 @@ export class Workspace {
   private listeners = new Set<() => void>();
   private unsubscribeSessions: () => void;
   private unsubscribeHosts: () => void;
+  /** 挂在 document 上的拖拽监听（dispose 时移除） */
+  private docListeners: Array<() => void> = [];
 
-  constructor(stage: HTMLElement, sessions: Sessions, getHosts: () => Host[]) {
+  constructor(
+    stage: HTMLElement,
+    sessions: Sessions,
+    getHosts: () => Host[],
+    options: { mode?: "main" | "detached" } = {},
+  ) {
     this.sessions = sessions;
     this.getHosts = getHosts;
+    this.mode = options.mode ?? "main";
     this.build(stage);
     sessions.attachPool(this.termPool);
+    // 命令同步的唯一落点：Session 里敲回车 → 这里决定要不要转发给同组会话
+    sessions.onCommand = (sessionId, lines) => this.broadcastCommand(sessionId, lines);
     this.unsubscribeSessions = sessions.onChange(() => this.syncWithSessions());
     // 主机是异步加载的：空状态里的「常去主机」要在数据到位后补上，
     // 否则首次启动（还没开过会话）时会看到一片空白卡片
@@ -140,6 +179,11 @@ export class Workspace {
 
     this.tabsEl.addEventListener("click", (event) => {
       const target = event.target as HTMLElement;
+      const groupHead = target.closest<HTMLElement>("[data-group-head]");
+      if (groupHead?.dataset.groupHead) {
+        this.openGroupMenu(groupHead.dataset.groupHead, groupHead);
+        return;
+      }
       const tabNode = target.closest<HTMLElement>("[data-tab]");
       if (!tabNode) return;
       const key = tabNode.dataset.tab as string;
@@ -182,6 +226,8 @@ export class Workspace {
       this.openTabMenu(tabNode.dataset.tab, tabNode);
     });
 
+    this.bindTabDrag();
+
     const actions = stage.querySelector<HTMLElement>(".tabbar-actions")!;
 
     const newButton = document.createElement("button");
@@ -190,7 +236,8 @@ export class Workspace {
     newButton.title = "新建会话（Ctrl+Shift+T）";
     newButton.innerHTML = icon("plus", 14);
     newButton.addEventListener("click", () => this.requestNewSession());
-    actions.appendChild(newButton);
+    // 独立窗口没有主机选择流程，不给「新建会话」入口
+    if (this.mode === "main") actions.appendChild(newButton);
 
     const listButton = document.createElement("button");
     listButton.className = "icon-btn";
@@ -242,13 +289,13 @@ export class Workspace {
 
   /* -------------------------------------------------- 标签操作 */
 
-  openTerminal(sessionId: string): void {
+  openTerminal(sessionId: string, activate = true): void {
     const existing = this.findTabBySession(sessionId);
     const key = existing?.key ?? `term:${sessionId}`;
     if (!existing) {
       this.tabs.push({ key, kind: "term", sessionIds: [sessionId], split: "row" });
     }
-    this.activateKey(key);
+    if (activate) this.activateKey(key);
   }
 
   openTool(hostId: string, tool: ToolKey): void {
@@ -283,6 +330,7 @@ export class Workspace {
     const index = this.tabs.findIndex((item) => item.key === key);
     const wasActive = this.activeKey === key;
     this.tabs = this.tabs.filter((item) => item.key !== key);
+    this.pruneGroups();
 
     if (wasActive) {
       // 先决定下一个标签，避免会话关闭事件里再次改 activeKey
@@ -467,6 +515,375 @@ export class Workspace {
     this.onOpenHost?.(host);
   }
 
+  /* -------------------------------------------------- 标签分组与拖拽 */
+
+  /**
+   * 标签拖拽。两种落点：
+   *   · 落在另一个标签上 → 合并成一个分组（同组标签在数组里保持连续）；
+   *   · 落在标签栏外松手 → 拆成独立窗口（真 OS 窗口，会话不断）。
+   *
+   * 用原生 drag & drop 就够了：合并是同一个窗口内的操作；拆窗口不靠 drop
+   * 事件交接，而是主窗口自己调后端建窗，再把会话交出去。
+   */
+  private bindTabDrag(): void {
+    const strip = this.tabsEl;
+
+    strip.addEventListener("dragstart", (event) => {
+      const node = (event.target as HTMLElement).closest<HTMLElement>("[data-tab]");
+      const key = node?.dataset.tab;
+      if (!node || !key) return;
+      const tab = this.findTab(key);
+      // 只拖终端标签：工具页依附于某台主机，拖进会话组 / 拆成独立窗口都没有意义
+      if (tab?.kind !== "term") {
+        event.preventDefault();
+        return;
+      }
+      this.dragKey = key;
+      this.dragOutside = false;
+      node.classList.add("is-dragging");
+      event.dataTransfer?.setData("text/plain", key);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+    });
+
+    strip.addEventListener("dragover", (event) => {
+      if (!this.dragKey) return;
+      // 还能收到 dragover 就说明指针仍在窗口内
+      this.dragOutside = false;
+      const target = (event.target as HTMLElement).closest<HTMLElement>("[data-tab]");
+      const key = target?.dataset.tab;
+      const ok = Boolean(key && key !== this.dragKey);
+      this.markDropTarget(ok ? target : null);
+      if (ok) {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      }
+    });
+
+    strip.addEventListener("drop", (event) => {
+      const source = this.dragKey;
+      const target = (event.target as HTMLElement).closest<HTMLElement>("[data-tab]");
+      const targetKey = target?.dataset.tab;
+      this.clearDragUi();
+      if (!source || !targetKey || targetKey === source) return;
+      event.preventDefault();
+      this.mergeTabInto(source, targetKey);
+    });
+
+    strip.addEventListener("dragend", () => {
+      const source = this.dragKey;
+      // 「拖出窗口」只认窗口级的拖离信号：拖拽期间指针离开 webview 时
+      // document 会收到 relatedTarget 为空的 dragleave。不用坐标判断，
+      // 因为按 Esc 取消拖拽时坐标也可能是 0，会把标签误弹成窗口。
+      const outside = this.dragOutside;
+      this.clearDragUi();
+      if (!source || !outside) return;
+      if (this.mode === "main") void this.detachKey(source);
+    });
+
+    // 窗口级进出：进窗口（任意位置的 dragover）→ 重置；离开文档 → 标记拖出
+    const onDragOver = (event: DragEvent) => {
+      if (!this.dragKey) return;
+      this.dragOutside = false;
+      const target = event.target as HTMLElement;
+      if (!target.closest?.("[data-tab]")) this.markDropTarget(null);
+    };
+    const onDragLeave = (event: DragEvent) => {
+      if (!this.dragKey) return;
+      if (!event.relatedTarget) this.dragOutside = true;
+    };
+    // 兜底：某些情况下标签上的 dragend 可能收不到（拖拽中途 DOM 被换掉等），
+    // 这里只管把状态清掉，真正的拆窗判定已经在 strip 的 dragend 里做完了
+    const onDocDragEnd = () => {
+      if (this.dragKey) this.clearDragUi();
+    };
+    document.addEventListener("dragover", onDragOver, true);
+    document.addEventListener("dragleave", onDragLeave, true);
+    document.addEventListener("dragend", onDocDragEnd);
+    this.docListeners.push(
+      () => document.removeEventListener("dragover", onDragOver, true),
+      () => document.removeEventListener("dragleave", onDragLeave, true),
+      () => document.removeEventListener("dragend", onDocDragEnd),
+    );
+  }
+
+  private markDropTarget(node: HTMLElement | null): void {
+    this.tabsEl.querySelectorAll(".is-drop-target").forEach((el) => {
+      if (el !== node) el.classList.remove("is-drop-target");
+    });
+    node?.classList.add("is-drop-target");
+  }
+
+  private clearDragUi(): void {
+    this.dragKey = null;
+    this.dragOutside = false;
+    this.tabsEl
+      .querySelectorAll(".is-drop-target,.is-dragging")
+      .forEach((el) => el.classList.remove("is-drop-target", "is-dragging"));
+    // 拖拽期间被推迟的重绘在这里补上（放到微任务，先让 drop/dragend 把手头的逻辑跑完）
+    if (this.renderPending) {
+      this.renderPending = false;
+      queueMicrotask(() => this.render());
+    }
+  }
+
+  /** 把来源标签并入目标标签所在的分组；目标不在组里就现建一个 */
+  private mergeTabInto(sourceKey: string, targetKey: string): void {
+    const source = this.findTab(sourceKey);
+    const target = this.findTab(targetKey);
+    if (!source || !target || source.kind !== "term" || target.kind !== "term") return;
+    if (source.group && source.group === target.group) return;
+
+    const existing = target.group ? this.groups.get(target.group) : undefined;
+    const gid = existing?.id ?? this.createGroup(this.groupNameFor(target));
+    this.placeInGroup(sourceKey, gid);
+    this.pruneGroups();
+    this.activateKey(sourceKey);
+    toast(`已合并到「${this.groups.get(gid)?.name ?? "会话组"}」`);
+  }
+
+  private groupNameFor(tab: Tab): string {
+    if (tab.kind !== "term") return "会话组";
+    const record = this.sessions.get(tab.sessionIds[0]);
+    return record?.hostName || record?.title || "会话组";
+  }
+
+  private createGroup(name: string, sync = false): string {
+    const id = `g${++this.groupSeq}`;
+    this.groups.set(id, {
+      id,
+      name: name.trim() || "会话组",
+      color: this.groups.size % GROUP_COLORS,
+      sync,
+    });
+    return id;
+  }
+
+  /**
+   * 把标签挪到组内末尾。
+   * 渲染时按「数组里连续的同一组」聚合成一个容器，所以同组标签必须连续：
+   * 插入点固定取最后一个组员之后，而不是就地插在目标旁边。
+   */
+  private placeInGroup(key: string, gid: string): void {
+    const tab = this.findTab(key);
+    if (!tab) return;
+    tab.group = gid;
+    const rest = this.tabs.filter((item) => item.key !== key);
+    let last = -1;
+    rest.forEach((item, index) => {
+      if (item.group === gid) last = index;
+    });
+    rest.splice(last >= 0 ? last + 1 : rest.length, 0, tab);
+    this.tabs = rest;
+  }
+
+  /** 标签关掉后清掉已经空掉的组，免得组菜单里残留幽灵条目 */
+  private pruneGroups(): void {
+    const used = new Set(this.tabs.map((tab) => tab.group).filter(Boolean));
+    for (const id of [...this.groups.keys()]) {
+      if (!used.has(id)) this.groups.delete(id);
+    }
+  }
+
+  private openGroupMenu(gid: string, anchor: HTMLElement): void {
+    const group = this.groups.get(gid);
+    if (!group) return;
+    const members = this.tabs.filter((tab) => tab.group === gid);
+    const terminals = members.filter((tab) => tab.kind === "term").length;
+
+    const menu = document.createElement("div");
+    menu.className = "menu";
+    menu.innerHTML = `
+      <div class="menu-head">${escapeHtml(group.name)} · ${members.length} 个标签</div>
+      <button type="button" data-act="sync" ${terminals < 2 ? "disabled" : ""}>
+        <span class="menu-row-check">${group.sync ? icon("check", 12) : ""}</span>
+        ${icon("refresh", 13)} 命令同步${group.sync ? "（已开启）" : ""}
+      </button>
+      <button type="button" data-act="rename">${icon("pencil", 13)} 重命名分组…</button>
+      <div class="menu-sep"></div>
+      <button type="button" data-act="ungroup">${icon("layers", 13)} 解散分组</button>
+      <button type="button" data-act="close-group" class="danger">${icon("close", 13)} 关闭组内全部标签</button>`;
+
+    popover(anchor, menu, { align: "left", width: 236 });
+    menu.addEventListener("click", (event) => {
+      const node = (event.target as HTMLElement).closest<HTMLElement>("[data-act]");
+      const action = node?.dataset.act;
+      if (!action || node?.hasAttribute("disabled")) return;
+      closePopover();
+      if (action === "sync") this.toggleGroupSync(gid);
+      else if (action === "rename") void this.renameGroup(gid);
+      else if (action === "ungroup") this.ungroup(gid);
+      else if (action === "close-group") void this.closeGroup(gid);
+    });
+  }
+
+  private toggleGroupSync(gid: string): void {
+    const group = this.groups.get(gid);
+    if (!group) return;
+    const terminals = this.tabs.filter((tab) => tab.group === gid && tab.kind === "term");
+    if (!group.sync && terminals.length < 2) {
+      toast("组内至少要有两个会话才能开启命令同步", true);
+      return;
+    }
+    group.sync = !group.sync;
+    this.render();
+    if (group.sync) {
+      toast(`「${group.name}」已开启命令同步：任一会话里按回车，命令会同时发给组内其余会话`, false);
+    } else {
+      toast(`「${group.name}」已关闭命令同步`);
+    }
+  }
+
+  private async renameGroup(gid: string): Promise<void> {
+    const group = this.groups.get(gid);
+    if (!group) return;
+    const name = await promptText("重命名分组", group.name, "分组名称");
+    const trimmed = name?.trim();
+    if (!trimmed) return;
+    group.name = trimmed;
+    this.render();
+  }
+
+  private ungroup(gid: string): void {
+    for (const tab of this.tabs) if (tab.group === gid) delete tab.group;
+    this.groups.delete(gid);
+    this.render();
+    this.emit();
+  }
+
+  private async closeGroup(gid: string): Promise<void> {
+    const keys = this.tabs.filter((tab) => tab.group === gid).map((tab) => tab.key);
+    for (const key of keys) await this.closeKey(key);
+  }
+
+  /**
+   * 命令同步的落点。
+   *
+   * 只在「本会话提交了一行」时触发（回车），不是逐字符镜像：逐字符会让
+   * 各会话的 readline 状态互相干扰，密码输入也会被复制出去；按行同步
+   * 对应的是「在组内所有机器上执行同一条命令」这个真实用法。
+   * 广播走 `writeLine` 直写 pty，不回到 onData，所以不会自己转发给自己。
+   */
+  private broadcastCommand(sessionId: string, lines: string[]): void {
+    const tab = this.findTabBySession(sessionId);
+    if (!tab?.group) return;
+    const group = this.groups.get(tab.group);
+    if (!group?.sync) return;
+    const targets = new Set<string>();
+    for (const item of this.tabs) {
+      if (item.kind !== "term" || item.group !== tab.group) continue;
+      for (const id of item.sessionIds) if (id !== sessionId) targets.add(id);
+    }
+    if (!targets.size) return;
+    for (const id of targets) {
+      for (const line of lines) this.sessions.writeLine(id, line);
+    }
+  }
+
+  /* -------------------------------------------------- 独立窗口 */
+
+  /**
+   * 把标签拆成独立窗口：本地终端先释放（不关会话），新窗口按同一份
+   * 后端会话重建终端并回放缓冲。建窗失败就把会话收回标签栏。
+   */
+  async detachKey(key: string): Promise<void> {
+    const tab = this.findTab(key);
+    if (!tab || tab.kind !== "term" || !tab.sessionIds.length) return;
+    if (this.mode !== "main") return;
+
+    const ids = [...tab.sessionIds];
+    const infos = ids
+      .map((id) => this.sessions.get(id))
+      .filter((info): info is NonNullable<typeof info> => Boolean(info));
+
+    const index = this.tabs.findIndex((item) => item.key === key);
+    this.tabs = this.tabs.filter((item) => item.key !== key);
+    if (this.activeKey === key) {
+      this.activeKey = this.tabs[Math.min(index, this.tabs.length - 1)]?.key ?? null;
+    }
+    this.pruneGroups();
+    this.render();
+    if (this.activeKey) this.mountActiveTab();
+    else this.disposeView();
+    this.emit();
+
+    for (const id of ids) this.sessions.release(id);
+
+    try {
+      await api.detachedOpen(ids);
+    } catch (error) {
+      toast(`拆出独立窗口失败：${errorText(error)}`, true);
+      for (const info of infos) await this.sessions.adopt(info);
+      if (infos[0]) this.openTerminal(infos[0].id);
+    }
+  }
+
+  /**
+   * 收编会话（独立窗口拖回标签栏 / 主窗口重建）。
+   * 会话在后端一直活着，这里只是重建终端；`adopt` 内含缓冲回放。
+   */
+  async adoptSessions(ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    let list: Awaited<ReturnType<typeof api.sessionList>> = [];
+    try {
+      list = await api.sessionList();
+    } catch {
+      /* 拿不到列表就只能放弃这一批，不影响已有标签 */
+    }
+    const infos = ids
+      .map((id) => list.find((info) => info.id === id))
+      .filter((info): info is NonNullable<typeof info> => Boolean(info));
+    for (const info of infos) await this.sessions.adopt(info);
+    for (const info of infos) this.openTerminal(info.id, false);
+    if (infos[0]) this.activateKey(`term:${infos[0].id}`);
+  }
+
+  /**
+   * 把一批会话放进同一个新分组（主机窗格「打开分组全部连接」用）。
+   * 不经过 openTerminal：那样每开一个都会切一次活动标签，闪屏。
+   */
+  groupSessions(sessionIds: string[], name: string, sync = false): void {
+    const keys: string[] = [];
+    for (const id of sessionIds) {
+      const existing = this.findTabBySession(id);
+      if (existing) {
+        keys.push(existing.key);
+        continue;
+      }
+      const key = `term:${id}`;
+      this.tabs.push({ key, kind: "term", sessionIds: [id], split: "row" });
+      keys.push(key);
+    }
+    if (!keys.length) return;
+
+    const ordered = keys
+      .map((key) => this.findTab(key))
+      .filter((tab): tab is TermTab => Boolean(tab));
+    const gid = this.createGroup(name, sync);
+    this.tabs = this.tabs.filter((tab) => !keys.includes(tab.key)).concat(ordered);
+    for (const tab of ordered) tab.group = gid;
+    this.pruneGroups();
+
+    this.activateKey(keys[keys.length - 1]);
+    if (sync) {
+      toast(`已开启命令同步：「${name}」里的 ${ordered.length} 个会话将同时执行命令`, false);
+    }
+  }
+
+  /** 当前标签栏里所有终端会话（独立窗口同步归属用） */
+  sessionIds(): string[] {
+    return this.tabs
+      .filter((tab): tab is TermTab => tab.kind === "term")
+      .flatMap((tab) => tab.sessionIds);
+  }
+
+  /** 主窗口把自己标签栏的屏幕位置报给后端，供「拖着窗口回来」判定落点 */
+  private reportTabbar(): void {
+    if (this.mode !== "main") return;
+    const rect = this.tabsEl.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    void api.setTabbarHit(rect.left, rect.top, rect.width, rect.height).catch(() => undefined);
+  }
+
   /** 标签右键菜单：重命名 / 重连 / 关闭这一组，替代原来的会话列表操作。 */
   private openTabMenu(key: string, anchor: HTMLElement): void {
     const tab = this.findTab(key);
@@ -481,6 +898,16 @@ export class Workspace {
     menu.innerHTML = `
       ${tab.kind === "term" ? `<button type="button" data-act="rename">${icon("pencil", 13)} 重命名</button>` : ""}
       ${closed ? `<button type="button" data-act="reconnect">${icon("refresh", 13)} 重新连接</button>` : ""}
+      ${
+        tab.kind === "term" && this.mode === "main"
+          ? `<button type="button" data-act="detach">${icon("float", 13)} 在独立窗口中打开</button>`
+          : ""
+      }
+      ${
+        tab.group
+          ? `<button type="button" data-act="ungroup-tab">${icon("layers", 13)} 移出分组</button>`
+          : ""
+      }
       ${
         tab.kind === "term"
           ? `<div class="menu-sep"></div>
@@ -498,7 +925,7 @@ export class Workspace {
       <button type="button" data-act="close-others">${icon("layers", 13)} 关闭其它标签</button>
       <button type="button" data-act="close-all">${icon("trash", 13)} 关闭全部标签</button>`;
 
-    popover(anchor, menu, { align: "left", width: 208 });
+    popover(anchor, menu, { align: "left", width: 232 });
     menu.addEventListener("click", (event) => {
       const node = (event.target as HTMLElement).closest<HTMLElement>("[data-act]");
       const action = node?.dataset.act;
@@ -506,7 +933,14 @@ export class Workspace {
       closePopover();
       if (action === "rename") void this.renameKey(key);
       else if (action === "reconnect") void this.reconnectKey(key);
-      else if (action === "split-right") {
+      else if (action === "detach") void this.detachKey(key);
+      else if (action === "ungroup-tab") {
+        const live = this.findTab(key);
+        if (live?.group) delete live.group;
+        this.pruneGroups();
+        this.render();
+        this.emit();
+      } else if (action === "split-right") {
         this.activateKey(key);
         this.splitActive("row");
       } else if (action === "split-down") {
@@ -599,6 +1033,7 @@ export class Workspace {
       return [{ ...tab, sessionIds: kept }];
     });
     const dropped = this.tabs.length !== before;
+    if (dropped) this.pruneGroups();
     if (dropped && this.activeKey && !this.findTab(this.activeKey)) {
       this.activeKey = this.tabs[this.tabs.length - 1]?.key ?? null;
     }
@@ -624,9 +1059,14 @@ export class Workspace {
   }
 
   render(): void {
+    // 拖拽期间不能重建标签 DOM：被拖的元素一换掉，浏览器会直接取消这次拖拽
+    if (this.dragKey) {
+      this.renderPending = true;
+      return;
+    }
     // 重绘会重置滚动位置：先记下来，再让活动标签兜底校正
     const scroll = this.tabsEl.scrollLeft;
-    this.tabsEl.innerHTML = this.tabs.map((tab) => this.tabHtml(tab)).join("");
+    this.tabsEl.innerHTML = this.tabsHtml();
     this.tabsEl.scrollLeft = scroll;
     const hasTabs = this.tabs.length > 0;
     this.tabbarEl.classList.toggle("is-empty", !hasTabs);
@@ -637,6 +1077,47 @@ export class Workspace {
     this.renderTermViews();
     this.syncToolHost();
     this.syncFindTarget();
+    this.reportTabbar();
+  }
+
+  /**
+   * 标签栏 HTML：同组的相邻标签聚合成一个 `.tab-group` 容器。
+   * 分组靠「数组里连续」来保证，`placeInGroup` 负责把标签挪到组尾。
+   */
+  private tabsHtml(): string {
+    const out: string[] = [];
+    let index = 0;
+    while (index < this.tabs.length) {
+      const tab = this.tabs[index];
+      const group = tab.group ? this.groups.get(tab.group) : undefined;
+      if (!group) {
+        // 组记录不在了（正常会被 pruneGroups 收掉）：按散标签画，不改状态
+        out.push(this.tabHtml(tab));
+        index += 1;
+        continue;
+      }
+      const members: Tab[] = [];
+      while (index < this.tabs.length && this.tabs[index].group === group.id) {
+        members.push(this.tabs[index]);
+        index += 1;
+      }
+      out.push(this.groupHtml(group, members));
+    }
+    return out.join("");
+  }
+
+  private groupHtml(group: TabGroup, members: Tab[]): string {
+    const sync = group.sync
+      ? `<span class="tab-group-sync" title="命令同步已开启">${icon("refresh", 10)}</span>`
+      : "";
+    const title = `${group.name} · ${members.length} 个标签${group.sync ? " · 命令同步" : ""}`;
+    return `
+      <div class="tab-group" data-group="${escapeHtml(group.id)}" data-color="${group.color}">
+        <button type="button" class="tab-group-head" data-group-head="${escapeHtml(group.id)}" title="${escapeHtml(title)}">
+          <span class="tab-group-name">${escapeHtml(group.name)}</span>${sync}
+        </button>
+        ${members.map((tab) => this.tabHtml(tab)).join("")}
+      </div>`;
   }
 
   /* -------------------------------------------------- 终端分屏容器 */
@@ -798,9 +1279,11 @@ export class Workspace {
     const active = tab.key === this.activeKey;
     const meta = this.tabMeta(tab);
     const closed = meta.statusClass === "is-closed";
+    // 只有终端标签可拖动：拖到别的标签上合并分组，拖出窗口拆成独立窗口
+    const drag = tab.kind === "term" ? ` draggable="true"` : "";
 
     return `
-      <div class="tab${active ? " active" : ""}${closed ? " is-closed" : ""}" data-tab="${escapeHtml(tab.key)}" role="tab" aria-selected="${active}" title="${escapeHtml(meta.statusTitle || meta.title)}">
+      <div class="tab${active ? " active" : ""}${closed ? " is-closed" : ""}${tab.group ? " is-grouped" : ""}" data-tab="${escapeHtml(tab.key)}"${drag} role="tab" aria-selected="${active}" title="${escapeHtml(meta.statusTitle || meta.title)}">
         ${meta.iconHtml}
         <span class="tab-title">${escapeHtml(meta.title)}</span>
         <button class="tab-close" data-tab-close title="关闭">${icon("close", 11)}</button>
@@ -808,6 +1291,15 @@ export class Workspace {
   }
 
   private renderEmpty(): void {
+    if (this.mode === "detached") {
+      this.emptyEl.innerHTML = `
+        <div class="empty-card">
+          <div class="empty-mark">${icon("terminal", 26)}</div>
+          <h2>这个独立窗口没有会话</h2>
+          <p>可以直接关闭窗口，或在主窗口把标签拖出来。</p>
+        </div>`;
+      return;
+    }
     const hosts = this.getHosts().slice(0, 6);
     const chips = hosts
       .map(
@@ -1030,11 +1522,15 @@ export class Workspace {
   /** 窗口尺寸 / 字号变化后由外壳调用 */
   refitActive(): void {
     this.fitActiveTab();
+    // 窗口挪动/缩放后标签栏在屏幕上的位置变了，重新上报给后端
+    this.reportTabbar();
   }
 
   dispose(): void {
     this.findUnsub?.();
     this.findUnsub = null;
+    for (const off of this.docListeners) off();
+    this.docListeners = [];
     this.unsubscribeHosts();
     this.unsubscribeSessions();
     this.disposeView();

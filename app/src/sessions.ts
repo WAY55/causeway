@@ -15,7 +15,9 @@ import "@xterm/xterm/css/xterm.css";
 
 import {
   api,
+  base64ToBytes,
   bytesToBase64,
+  onSessionGone,
   onSessionStatus,
   onSshClosed,
   onSshData,
@@ -44,6 +46,13 @@ interface TermEntry {
   zmodem: ZmodemChannel;
   /** 断开提示只写一次 */
   notified: boolean;
+  /**
+   * 正在回放历史输出（从独立窗口收编 / adopt 时）。
+   * 这期间实时数据先存进 `pending`，等历史写上去以后再按到达顺序补上，
+   * 否则「后到的历史」会盖在「先到的实时输出」后面。
+   */
+  replaying: boolean;
+  pending: Uint8Array[];
 }
 
 type Listener = () => void;
@@ -131,11 +140,26 @@ export class Sessions {
    */
   onReconnectRequest: ((sessionId: string) => Promise<boolean>) | null = null;
 
-  async init(): Promise<void> {
+  /**
+   * 用户在某个会话里敲下回车时的回调（参数是该次输入里提交的整行命令）。
+   * 分组「命令同步」由 Workspace 注入实现：它知道哪些会话在同一个组里。
+   */
+  onCommand: ((sessionId: string, lines: string[]) => void) | null = null;
+
+  /**
+   * @param options.cleanupLeftovers 启动时清掉后端残留会话。
+   *   主窗口固定为 true（webview 重载后旧终端已不可恢复）；
+   *   独立窗口必须传 false —— 它要接管的正是这些「看起来像残留」的会话。
+   */
+  async init(options: { cleanupLeftovers?: boolean } = {}): Promise<void> {
     this.disposers.push(
       await onSshData((sessionId, bytes) => {
         const entry = this.terms.get(sessionId);
         if (!entry) return;
+        if (entry.replaying) {
+          entry.pending.push(bytes);
+          return;
+        }
         // 先过 ZMODEM 探测器：普通输出它会原样交回（to_terminal），
         // 远端 rz / sz 的握手帧则被它吃掉，不会在屏幕上刷乱码
         entry.zmodem.consume(bytes);
@@ -144,6 +168,12 @@ export class Sessions {
     this.disposers.push(
       await onSshClosed((sessionId, reason) => {
         this.markClosed(sessionId, reason);
+      }),
+    );
+    // 会话在别的窗口被关掉：这边只收标签，不去再关一次（后端已经关了）
+    this.disposers.push(
+      await onSessionGone((sessionId) => {
+        this.forget(sessionId);
       }),
     );
     this.disposers.push(
@@ -164,6 +194,7 @@ export class Sessions {
       }),
     );
 
+    if (options.cleanupLeftovers === false) return;
     // webview 重载后旧终端已不可恢复，清掉后端残留会话，避免列表里出现幽灵连接
     try {
       const leftovers = await api.sessionList();
@@ -257,7 +288,7 @@ export class Sessions {
     };
     this.records.set(id, record);
     this.order.push(id);
-    this.createTerm(id, host);
+    this.createTerm(id, `\x1b[2m正在连接 ${host.username}@${host.host}:${host.port} …\x1b[0m`);
     this.setActive(id);
     this.emit();
     return id;
@@ -317,13 +348,83 @@ export class Sessions {
   }
 
   async close(id: string): Promise<void> {
-    const index = this.order.indexOf(id);
     try {
       await api.shellClose(id);
     } catch {
       /* 后端可能已断开 */
     }
+    this.forget(id);
+  }
+
+  /**
+   * 在**已经连上**的会话上重建终端：标签从独立窗口收编回来时用。
+   *
+   * 连接挂在后端，这里只补两件事：新的 xterm 实例，以及把拖出去之前的
+   * 屏幕内容用后端缓冲回放上去。`ssh:data` 是全局广播，回放完成后
+   * 实时输出自然接上。
+   */
+  async adopt(info: SessionInfo): Promise<void> {
+    if (this.terms.has(info.id)) {
+      this.activate(info.id);
+      return;
+    }
+    // 先发快照请求再建终端：此后到达的实时数据都在 pending 里排队，
+    // 与快照内容不重叠（快照截止于请求那一刻）
+    const snapshot = api.sessionReplay(info.id).catch(() => null);
+    const record: SessionInfo = { ...info, title: info.title || info.hostName };
+    this.records.set(info.id, record);
+    this.order.push(info.id);
+    const entry = this.createTerm(info.id);
+    entry.replaying = true;
+    this.setActive(info.id);
+    this.emit();
+
+    const encoded = await snapshot;
+    // 等快照期间用户可能已经关掉/又拖走这个标签
+    if (this.terms.get(info.id) !== entry) return;
+    if (encoded) {
+      const bytes = base64ToBytes(encoded);
+      if (bytes.length) entry.term.write(bytes);
+    }
+    entry.replaying = false;
+    const queued = entry.pending;
+    entry.pending = [];
+    for (const chunk of queued) entry.zmodem.consume(chunk);
+    window.requestAnimationFrame(() => {
+      this.fit(info.id);
+      entry.term.focus();
+    });
+  }
+
+  /**
+   * 放弃本地终端但**不关会话**：标签拖出成独立窗口时用。
+   * 会话仍然活在后端，由新窗口重新接管。
+   */
+  release(id: string): void {
+    this.forget(id);
+  }
+
+  /** 往指定会话写一行命令（命令同步用；enter 固定为真：行尾补 \r） */
+  writeLine(id: string, line: string): boolean {
+    const record = this.records.get(id);
+    if (!record || record.status === "closed") return false;
+    const payload = `${line}\r`;
+    void api
+      .shellWrite(id, bytesToBase64(new TextEncoder().encode(payload)))
+      .catch(() => undefined);
+    return true;
+  }
+
+  /** 当前挂在本地终端池里的会话 id（独立窗口同步归属用） */
+  sessionIds(): string[] {
+    return [...this.order];
+  }
+
+  /** 只清理本地状态：终端、记录、顺序。不碰后端会话 */
+  private forget(id: string): void {
+    const index = this.order.indexOf(id);
     const entry = this.terms.get(id);
+    if (!entry && !this.records.has(id)) return;
     entry?.zmodem.dispose();
     entry?.term.dispose();
     entry?.el.remove();
@@ -411,7 +512,7 @@ export class Sessions {
     }
   }
 
-  private createTerm(id: string, host: Host): TermEntry {
+  private createTerm(id: string, banner?: string): TermEntry {
     const el = document.createElement("div");
     el.className = "term-item";
     el.dataset.session = id;
@@ -459,6 +560,8 @@ export class Sessions {
         },
       }),
       notified: false,
+      replaying: false,
+      pending: [],
     };
     this.terms.set(id, entry);
 
@@ -473,7 +576,7 @@ export class Sessions {
 
     this.guardPaste(entry);
 
-    term.writeln(`\x1b[2m正在连接 ${host.username}@${host.host}:${host.port} …\x1b[0m`);
+    if (banner) term.writeln(banner);
 
     term.onData((data) => {
       // 传输期间整条通道归 ZMODEM 用，敲键盘只会把二进制流冲坏；
@@ -494,6 +597,9 @@ export class Sessions {
         .shellWrite(id, bytesToBase64(new TextEncoder().encode(data)))
         .catch(() => undefined);
       const lines = entry.tracker.feed(data);
+      // 命令同步：Workspace 在这个回调里把整行发给同组的其它会话。
+      // 广播走 `writeLine` 直达 pty，不经过它们的 onData，所以不会循环。
+      if (lines.length) this.onCommand?.(id, lines);
       if (!lines.length || !getPrefs().captureTerminalHistory) return;
       for (const line of lines) {
         void pushHistory({

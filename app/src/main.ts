@@ -9,7 +9,17 @@
  *   main      —— 把上面几层接起来，处理全局快捷键、主题、MCP 确认弹窗
  */
 
-import { api, onHistoryChanged, onHostsChanged, onMcpConfirm, type ConfirmRequest, type Host } from "./api";
+import {
+  api,
+  onDetachedFolded,
+  onDetachedMoving,
+  onDetachedSettle,
+  onHistoryChanged,
+  onHostsChanged,
+  onMcpConfirm,
+  type ConfirmRequest,
+  type Host,
+} from "./api";
 import { emitBus, onBus } from "./bus";
 import type { AppContext } from "./context";
 import { installDesktopBehaviors } from "./desktop";
@@ -30,7 +40,7 @@ import { createFilesPane } from "./panes/files-pane";
 import { createHostsPane } from "./panes/hosts-pane";
 import { createSnippetsPane } from "./panes/snippets-pane";
 import { LEVEL_NAME } from "./permissions";
-import { bindHostsRefresher, getGroupBook, reloadGroups } from "./stores/groups";
+import { bindHostsRefresher, getGroupBook, isWithinPath, leafName, normalizePath, reloadGroups } from "./stores/groups";
 import {
   flushPrefs,
   getPrefs,
@@ -88,10 +98,13 @@ app.innerHTML = `
       <button type="button" class="menu-trigger" data-menu="help" role="menuitem" aria-haspopup="menu">帮助</button>
     </nav>
     <span class="grow"></span>
-    <span class="top-hint">单击标签切换 · 双击标题重命名 · 中键关闭</span>
+    <span class="top-hint">单击切换 · 双击重命名 · 中键关闭 · 拖标签可分组 / 拆窗</span>
     <button type="button" class="top-btn primary" id="btn-new-session">${icon("plus", 14)}新建会话</button>
   </header>
   <div class="body" id="body"></div>
+  <div class="detach-hint" id="detach-hint" hidden>
+    松开鼠标，把独立窗口里的会话收回标签栏
+  </div>
   <footer class="statusbar">
     <div class="status-active" id="status-active"></div>
     <span class="grow"></span>
@@ -209,6 +222,34 @@ async function openSession(host: Host): Promise<void> {
   await connectWithCredentialRetry(id, host);
 }
 
+/**
+ * 主机窗格「打开分组全部连接」：把该分组（含子分组）的主机一次性连上，
+ * 并放进同一个标签分组。
+ *
+ * 口令必须串行确认 —— 没记住口令的机器只能一台一台问；确认完再并行建连接，
+ * 这样十几台机器不会变成「握手一次等一次」。中途取消某一台只是跳过它，
+ * 其余照常打开。
+ */
+async function openGroupSessions(groupPath: string, sync: boolean): Promise<void> {
+  const targets = hosts.filter((host) => isWithinPath(normalizePath(host.group), groupPath));
+  if (!targets.length) {
+    toast("这个分组里还没有主机", true);
+    return;
+  }
+
+  const ready: Host[] = [];
+  for (const host of targets) {
+    if (await requestCredentials(host)) ready.push(host);
+  }
+  if (!ready.length) return;
+
+  // 先全部登记会话（标签一次性出现，连线过程在后台跑），再并行连接
+  const ids = ready.map((host) => sessions.create(host));
+  const name = leafName(groupPath) || groupPath || "会话组";
+  workspace.groupSessions(ids, name, sync);
+  await Promise.all(ready.map((host, index) => connectWithCredentialRetry(ids[index], host)));
+}
+
 async function editHost(host: Host | null, preset?: { group?: string }): Promise<void> {
   const result = await openHostEditor(host, preset);
   if (!result) return;
@@ -258,6 +299,7 @@ Object.assign(ctx, {
   getHosts: () => hosts,
   reloadHosts,
   openSession,
+  openGroupSessions,
   // 工具页（命令 / SFTP / 隧道）同样要连接，没记住口令时先问一次再开
   openTool: (hostId: string, tool: "command" | "sftp" | "tunnels") => {
     const host = hosts.find((item) => item.id === hostId);
@@ -1092,6 +1134,47 @@ async function boot(): Promise<void> {
     await onHistoryChanged(applyHistory);
   } catch {
     /* 事件桥不可用时静默降级：下一次终端命令回包仍会带全量快照 */
+  }
+
+  // 独立窗口 ↔ 主窗口：拖动期间亮起落点提示，松手且落在标签栏上就把会话收回来
+  try {
+    const hint = document.getElementById("detach-hint")!;
+    // 拖动期间光标可能不动（只是窗口在动），用时间窗控制提示的存续
+    let hoverUntil = 0;
+    const showHint = (on: boolean) => {
+      hint.hidden = !on;
+    };
+
+    await onDetachedMoving((label) => {
+      hoverUntil = performance.now() + 700;
+      void api
+        .detachedHoverMain(label)
+        .then((hover) => {
+          if (performance.now() <= hoverUntil) showHint(hover);
+        })
+        .catch(() => showHint(false));
+    });
+
+    await onDetachedSettle((label) => {
+      hoverUntil = performance.now() + 500;
+      void (async () => {
+        const hover = await api.detachedHoverMain(label).catch(() => false);
+        showHint(false);
+        if (!hover) return;
+        // 会话列表由后端在关窗时广播（detached:folded），这里只负责收窗
+        await api.detachedFold(label).catch(() => undefined);
+      })();
+    });
+
+    await onDetachedFolded(({ sessions: ids }) => {
+      void workspace.adoptSessions(ids);
+    });
+
+    window.setInterval(() => {
+      if (performance.now() > hoverUntil) showHint(false);
+    }, 200);
+  } catch {
+    /* 事件桥不可用时不影响主功能：拖拽拆窗仍可用，只是没有落点提示 */
   }
 }
 

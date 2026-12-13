@@ -5189,3 +5189,192 @@ body.is-locked .app {
   gap: 8px;
 }
 
+/* ---------------------------------------------------------------- 标签分组
+ * 同组标签被一个淡色容器包住，组头（小胶囊）点开就是组菜单。
+ * 组色只用三种派生值（实色 / 淡底 / 边线），避免每处再算透明度。
+ */
+.tab-group {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  flex: none;
+  padding: 0 3px;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: var(--group-tint);
+  box-shadow: inset 0 0 0 1px var(--group-line);
+}
+
+.tab-group[data-color="0"] {
+  --group-color: #4f8cff;
+  --group-tint: rgba(79, 140, 255, 0.11);
+  --group-line: rgba(79, 140, 255, 0.34);
+}
+
+.tab-group[data-color="1"] {
+  --group-color: #22c55e;
+  --group-tint: rgba(34, 197, 94, 0.11);
+  --group-line: rgba(34, 197, 94, 0.32);
+}
+
+.tab-group[data-color="2"] {
+  --group-color: #a855f7;
+  --group-tint: rgba(168, 85, 247, 0.12);
+  --group-line: rgba(168, 85, 247, 0.34);
+}
+
+.tab-group[data-color="3"] {
+  --group-color: #f59e0b;
+  --group-tint: rgba(245, 158, 11, 0.12);
+  --group-line: rgba(245, 158, 11, 0.34);
+}
+
+.tab-group[data-color="4"] {
+  --group-color: #06b6d4;
+  --group-tint: rgba(6, 182, 212, 0.12);
+  --group-line: rgba(6, 182, 212, 0.34);
+}
+
+.tab-group[data-color="5"] {
+  --group-color: #ef4444;
+  --group-tint: rgba(239, 68, 68, 0.11);
+  --group-line: rgba(239, 68, 68, 0.32);
+}
+
+.tab-group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 20px;
+  margin: 0 2px 5px 1px;
+  padding: 0 7px;
+  border: 1px solid var(--group-line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+  transition: color var(--dur) ease, border-color var(--dur) ease;
+}
+
+.tab-group-head::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--group-color);
+  flex: none;
+}
+
+.tab-group-head:hover {
+  color: var(--text);
+  border-color: var(--group-color);
+}
+
+.tab-group-name {
+  max-width: 104px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-group-sync {
+  display: flex;
+  color: var(--group-color);
+  animation: group-sync-pulse 2s ease-in-out infinite;
+}
+
+@keyframes group-sync-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+/* 组内标签：容器已经给了底色，标签自身不再重复画背景 */
+.tab-group .tab {
+  background: transparent;
+}
+
+.tab-group .tab:hover {
+  background: var(--hover);
+}
+
+.tab-group .tab.active {
+  background: var(--term-bg);
+}
+
+/* 拖拽：来源半透明；落点整块高亮（合并成组） */
+.tab[draggable="true"] {
+  cursor: grab;
+}
+
+.tab.is-dragging {
+  opacity: 0.5;
+  cursor: grabbing;
+}
+
+.tab.is-drop-target {
+  background: var(--accent-soft) !important;
+  box-shadow: inset 0 0 0 1px var(--accent);
+  color: var(--text);
+}
+
+/* 拖动独立窗口经过主窗口标签栏时的提示：跟着落点走，不挡鼠标 */
+.detach-hint {
+  position: fixed;
+  left: 50%;
+  top: calc(var(--topbar-h) + 8px);
+  transform: translateX(-50%);
+  z-index: 85;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--accent-contrast);
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26);
+  pointer-events: none;
+}
+
+/* ---------------------------------------------------------------- 独立窗口
+ * 独立窗口复用同一套舞台，只是外壳更薄：一条细顶栏 + 状态栏。
+ */
+.detached-bar {
+  flex: none;
+  height: var(--topbar-h);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px 0 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.detached-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  user-select: none;
+}
+
+.app.is-detached .body {
+  /* 独立窗口没有窗格，舞台直接铺满 */
+  display: flex;
+}
+
+.app.is-detached .stage {
+  flex: 1;
+}
+
+

@@ -282,22 +282,35 @@ export function createHostsPane(ctx: AppContext): PaneInstance {
   }
 
   function openGroupMenu(path: string, anchor: HTMLElement): void {
+    const count = treeIndex.get(path)?.count ?? 0;
     const menu = document.createElement("div");
     menu.className = "menu";
     menu.innerHTML = `
-      <div class="menu-head">${escapeHtml(displayPath(path))}</div>
+      <div class="menu-head">${escapeHtml(displayPath(path))} · ${count} 台</div>
+      <button type="button" data-cmd="open-all" ${count ? "" : "disabled"}>${icon(
+        "terminal",
+        13,
+      )} 打开全部连接（${count}）</button>
+      <button type="button" data-cmd="open-sync" ${count > 1 ? "" : "disabled"}>${icon(
+        "refresh",
+        13,
+      )} 打开并开启命令同步</button>
+      <div class="menu-sep"></div>
       <button type="button" data-cmd="new-host">${icon("plus", 13)} 在此分组新建主机</button>
       <button type="button" data-cmd="new-child">${icon("folder", 13)} 新建子分组…</button>
       <button type="button" data-cmd="rename">${icon("pencil", 13)} 重命名…</button>
       <button type="button" data-cmd="export">${icon("export", 13)} 导出此分组…</button>
       <div class="menu-sep"></div>
       <button type="button" data-cmd="delete" class="danger">${icon("trash", 13)} 删除分组…</button>`;
-    popover(anchor, menu, { width: 190 });
+    popover(anchor, menu, { width: 218 });
     menu.querySelectorAll<HTMLElement>("[data-cmd]").forEach((button) => {
       button.addEventListener("click", () => {
         const cmd = button.dataset.cmd;
+        if (!cmd || button.hasAttribute("disabled")) return;
         closePopover();
-        if (cmd === "new-host") void ctx.editHost(null, { group: path });
+        if (cmd === "open-all") void ctx.openGroupSessions(path, false);
+        else if (cmd === "open-sync") void ctx.openGroupSessions(path, true);
+        else if (cmd === "new-host") void ctx.editHost(null, { group: path });
         else if (cmd === "new-child") void createGroup(path);
         else if (cmd === "rename") void renameGroup(path);
         else if (cmd === "export")

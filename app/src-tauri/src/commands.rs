@@ -885,6 +885,20 @@ pub fn shell_pending(state: State<'_, Arc<AppState>>, session_id: String) -> Res
         .load(std::sync::atomic::Ordering::Relaxed) as u64)
 }
 
+/// 取会话最近的一段终端输出（base64），供独立窗口重建 xterm 时回放。
+///
+/// 只返回缓冲，不改变任何状态：调用方拿到快照后照常监听 `ssh:data`，
+/// 快照与实时数据由后端按「先记缓冲、再广播」的顺序保证不漏不重。
+#[tauri::command]
+pub fn session_replay(state: State<'_, Arc<AppState>>, session_id: String) -> Result<String, String> {
+    use base64::Engine;
+    let shells = state.shells.lock().unwrap();
+    let handle = shells.get(&session_id).ok_or("会话不存在")?;
+    let buffer = handle.output.lock().unwrap();
+    let bytes: Vec<u8> = buffer.iter().copied().collect();
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 #[tauri::command]
 pub fn shell_resize(
     state: State<'_, Arc<AppState>>,

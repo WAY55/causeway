@@ -17,6 +17,7 @@ mod ssh;
 mod state;
 mod store;
 mod webview_guard;
+mod windows;
 mod zmodem;
 
 use std::sync::Arc;
@@ -140,6 +141,13 @@ pub fn run() {
             commands::shell_close,
             commands::session_list,
             commands::session_rename,
+            commands::session_replay,
+            windows::detached_open,
+            windows::detached_set_sessions,
+            windows::detached_list,
+            windows::detached_fold,
+            windows::detached_hover_main,
+            windows::set_tabbar_hit,
             commands::exec_command,
             commands::sftp_list,
             commands::sftp_read,

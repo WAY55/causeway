@@ -26,6 +26,7 @@ import {
   type SessionStatus,
 } from "./api";
 import { clearPainted, findMatches, paintHighlights } from "./highlight-paint";
+import { LineTracker } from "./line-tracker";
 import { getPrefs, onPrefsChange } from "./prefs";
 import { getHistory, pushHistory } from "./stores/history";
 import { addHighlight, type AddResult } from "./stores/highlights";
@@ -96,46 +97,6 @@ function newId(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-/**
- * 追踪终端里的输入行，用于把「在终端里手敲的命令」也记进历史。
- * 只处理最常见的编辑键；遇到方向键等光标移动会把行标记为不可靠，
- * 但仍然记录（宁可偶尔记错，也不要漏掉命令）。
- */
-class LineTracker {
-  private buffer = "";
-
-  /** 当前还没提交的半行（「复制命令」读的就是它，回车后会被清空） */
-  pending(): string {
-    return this.buffer;
-  }
-
-  /** 返回本次写入里所有执行过的行：一次 data 里可能含多条命令（粘贴/宏） */
-  feed(data: string): string[] {
-    const committed: string[] = [];
-    for (const ch of Array.from(data)) {
-      const code = ch.codePointAt(0) ?? 0;
-      if (ch === "\r") {
-        const line = this.buffer.trim();
-        if (line.length) committed.push(line);
-        this.buffer = "";
-      } else if (ch === "\n" || ch === "\x1b") {
-        // 换行与转义序列（方向键等）不进入缓冲：
-        // 光标移动会让缓冲与屏幕上真正的一行不完全一致，宁可少记也不记脏数据
-      } else if (code === 127 || code === 8) {
-        // 按码点退格：CJK / emoji 不能被切掉半个代理对
-        const chars = Array.from(this.buffer);
-        chars.pop();
-        this.buffer = chars.join("");
-      } else if (code === 3 || code === 21) {
-        this.buffer = "";
-      } else if (code >= 32) {
-        if (this.buffer.length < 4096) this.buffer += ch;
-      }
-    }
-    return committed;
-  }
 }
 
 /** 记住多少条「命令所在行」用于上下跳转：再多也没人会翻那么远 */

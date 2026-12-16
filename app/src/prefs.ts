@@ -129,6 +129,8 @@ export interface UiPrefs {
   historyView: HistoryView;
   /** 终端高亮规则（右键菜单「标记颜色」产生，重启后仍然生效） */
   highlights: HighlightRule[];
+  /** 已经弹过更新公告的应用版本；空串 = 首次安装（下次启动展示） */
+  announcementSeen: string;
 }
 
 export const LAYOUT_PRESETS: Array<{
@@ -209,6 +211,8 @@ export function defaultPrefs(): UiPrefs {
     historyView: "list",
     // 高亮规则默认没有：右键「标记颜色」才会往里加
     highlights: [],
+    // 首次安装还没有看过任何版本的公告
+    announcementSeen: "",
   };
 }
 
@@ -310,6 +314,9 @@ export function normalizePrefs(raw: unknown): UiPrefs {
   }
 
   base.highlights = clampHighlights(source.highlights);
+  if (typeof source.announcementSeen === "string") {
+    base.announcementSeen = source.announcementSeen.trim();
+  }
 
   // 主机分组折叠状态：只认字符串路径，顺手去重（旧路径找不到分组时自然被忽略）。
   // 空串是「未分组」这一伪分组的路径，必须保留，不能按 falsy 过滤掉。

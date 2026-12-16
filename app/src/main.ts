@@ -75,6 +75,7 @@ import {
   popover,
   toast,
 } from "./ui";
+import { announceOnLaunch, openAnnouncementHistory } from "./views/announcements";
 import { promptHostPassword, type CredentialInput } from "./views/credential";
 import { openHostEditor } from "./views/host-editor";
 import { openHostExport } from "./views/host-export";
@@ -672,7 +673,10 @@ function toolsEntries(): MenuEntry[] {
 }
 
 function helpEntries(): MenuEntry[] {
-  return [{ kind: "item", label: "关于 Causeway", run: () => showAbout() }];
+  return [
+    { kind: "item", label: "更新公告", icon: "history", run: () => openAnnouncementHistory() },
+    { kind: "item", label: "关于 Causeway", run: () => showAbout() },
+  ];
 }
 
 function menuEntries(id: MenuId): MenuEntry[] {
@@ -1117,6 +1121,9 @@ async function boot(): Promise<void> {
   // 首屏已经画出来了：告诉后端别再弹"界面未能加载"。放在有 await 的事件桥之前，
   // 避免事件桥异常时误判成白屏。
   void api.pageReady().catch(() => undefined);
+
+  // 首次安装或刚升级：拉取当前版本的 GitHub Release，只弹这一版的更新公告
+  void announceOnLaunch();
 
   // 主题跟随系统时，系统切换深浅色要实时反映
   watchSystemTheme(() => {

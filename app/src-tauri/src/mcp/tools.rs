@@ -256,6 +256,14 @@ pub fn tool_defs() -> Value {
               "group": str_p("只返回该分组前缀下的命令，如 运维/服务"),
               "query": str_p("按名称、命令或分组做不区分大小写的关键字过滤")
           }, "additionalProperties": false } },
+        { "name": "ssh_list_history", "description": "查询历史命令（只读）。按时间倒序返回，可按主机、来源、关键字过滤并限制条数",
+          "inputSchema": { "type": "object", "properties": {
+              "host_id": str_p("只返回该主机的历史命令"),
+              "source": { "type": "string", "enum": ["terminal", "exec", "snippet", "mcp"],
+                  "description": "按执行来源过滤：terminal 终端输入 / exec 命令执行页 / snippet 常用命令 / mcp MCP 工具" },
+              "query": str_p("按命令内容或主机名做不区分大小写的关键字过滤"),
+              "limit": { "type": "integer", "description": "最多返回条数，默认 50，上限 500" }
+          }, "additionalProperties": false } },
         { "name": "ssh_add_host", "description": "新增主机（写操作）",
           "inputSchema": { "type": "object", "properties": {
               "name": str_p("名称"), "host": str_p("地址"), "username": str_p("用户名"),
@@ -418,6 +426,37 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                         "lastUsedAt": sn.last_used_at,
                     })
                 })
+                .collect();
+            Ok(json!(out))
+        }
+        "ssh_list_history" => {
+            let host_id = s(args, "host_id");
+            let source = s(args, "source").trim().to_lowercase();
+            if !source.is_empty()
+                && !matches!(source.as_str(), "terminal" | "exec" | "snippet" | "mcp")
+            {
+                return Err(format!(
+                    "source 取值无效：{source}（可选 terminal / exec / snippet / mcp）"
+                ));
+            }
+            let query = s(args, "query").trim().to_lowercase();
+            let limit = u64_of(args, "limit", 50).clamp(1, 500) as usize;
+            let history = state.history.lock().unwrap().clone();
+            let out: Vec<Value> = history
+                .into_iter()
+                .filter(|entry| {
+                    if !host_id.is_empty() && entry.host_id != host_id {
+                        return false;
+                    }
+                    if !source.is_empty() && entry.source != source {
+                        return false;
+                    }
+                    query.is_empty()
+                        || entry.command.to_lowercase().contains(&query)
+                        || entry.host_name.to_lowercase().contains(&query)
+                })
+                .take(limit)
+                .map(|entry| json!(entry))
                 .collect();
             Ok(json!(out))
         }

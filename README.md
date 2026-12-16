@@ -138,9 +138,9 @@ npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
 > 会话兼容性：服务端返回 `Mcp-Session-Id`，但每个请求都是无状态的。客户端在程序重启后
 > 沿用旧会话号也照常处理，并在响应头换发新会话号让客户端自愈。
 
-## MCP 工具（23 个）
+## MCP 工具（24 个）
 
-- 读取：`ssh_list_hosts`、`ssh_get_host`、`ssh_test_connection`、`ssh_list_sessions`、`ssh_sftp_list`、`ssh_sftp_read`、`ssh_tunnel_list`、`ssh_get_settings`、`ssh_list_snippets`
+- 读取：`ssh_list_hosts`、`ssh_get_host`、`ssh_test_connection`、`ssh_list_sessions`、`ssh_sftp_list`、`ssh_sftp_read`、`ssh_tunnel_list`、`ssh_get_settings`、`ssh_list_snippets`、`ssh_list_history`
 - 写入：`ssh_add_host`、`ssh_update_host`、`ssh_delete_host`、`ssh_connect`、`ssh_disconnect`、`ssh_exec`、`ssh_run_snippet`、`ssh_sftp_upload`、`ssh_sftp_download`、`ssh_sftp_write`、`ssh_sftp_mkdir`、`ssh_sftp_delete`、`ssh_tunnel_start`、`ssh_tunnel_stop`
 
 写入类工具受审批等级约束，三档含义：

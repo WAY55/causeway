@@ -12,6 +12,7 @@
  */
 
 import { api } from "./api";
+import { normalizeSnippetGroup } from "./snippet-params";
 import { isThemeChoice, type ThemeChoice } from "./theme";
 
 export type PaneKey = "hosts" | "history" | "snippets" | "files";
@@ -114,6 +115,10 @@ export interface UiPrefs {
   bottomTab: PaneKey | null;
   /** 主机窗格里收起的分组（存路径，改名后会留下无效项，无害） */
   hostsCollapsed: string[];
+  /** 常用命令里手动建过的分组（含空分组；存路径，多级路径会连同各级祖先一起登记） */
+  snippetFolders: string[];
+  /** 常用命令窗格里收起的分组（存路径） */
+  snippetCollapsed: string[];
   /** rz/sz 下载时上次选的目录，下次弹目录框默认落在这里；空串 = 用系统默认 */
   downloadDir: string;
   /** 文件窗格的呈现方式 */
@@ -195,6 +200,8 @@ export function defaultPrefs(): UiPrefs {
     termFontSize: TERM_FONT_DEFAULT,
     bottomTab: "history",
     hostsCollapsed: [],
+    snippetFolders: [],
+    snippetCollapsed: [],
     downloadDir: "",
     filesView: "list",
     filesShowHidden: true,
@@ -315,6 +322,22 @@ export function normalizePrefs(raw: unknown): UiPrefs {
       ),
     );
   }
+
+  // 常用命令的空分组与折叠状态：统一按分组路径规范（`/` 分段、去空段），
+  // 免得界面里存进 `/运维/` 这类写法后跟命令自带的 group 对不上。
+  const clampPaths = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? Array.from(
+          new Set(
+            value
+              .filter((item): item is string => typeof item === "string")
+              .map((item) => normalizeSnippetGroup(item))
+              .filter(Boolean),
+          ),
+        )
+      : [];
+  base.snippetFolders = clampPaths(source.snippetFolders);
+  base.snippetCollapsed = clampPaths(source.snippetCollapsed);
 
   // v1 的左侧窗格叫 sessions（会话 + 主机两段）；v2 起改为 hosts。
   // 把旧字段的显隐/停靠位继承过来，用户升级后布局不会跳回默认。

@@ -15,6 +15,7 @@ import type { AppContext } from "../context";
 import { relativeTime, escapeHtml, icon } from "../ui";
 import { getHistory } from "../stores/history";
 import { getSnippets, touchSnippet } from "../stores/snippets";
+import { resolveSnippetCommand } from "../snippet-params";
 
 type PaletteGroup = "标签" | "主机" | "历史命令" | "常用命令";
 
@@ -276,7 +277,11 @@ function collectItems(ctx: AppContext): PaletteItem[] {
       icon: "snippets",
       search: `${snippet.name} ${snippet.command} ${snippet.group}`.toLowerCase(),
       run: () => {
-        if (fillTerminal(ctx, snippet.command)) void touchSnippet(snippet.id);
+        // 带参数占位符的命令先弹窗确认参数；取消则什么都不发
+        void resolveSnippetCommand(snippet).then((command) => {
+          if (command === null) return;
+          if (fillTerminal(ctx, command)) void touchSnippet(snippet.id);
+        });
       },
     });
   }

@@ -14,6 +14,9 @@
  *   · 「导出明文密码」：口令以**明文**写进文件；
  *   · 「导出私钥」：把私钥**内容**写进文件（导入时落成 keys/<id>.pem）。
  * 两者都意味着「拿到文件就能登录」，必须把后果写在勾选项底下，而不是藏在帮助里。
+ *
+ * 可选的导出密码：勾选后整份文件用 AES-256-GCM 加密（v3 信封），
+ * 导入时必须输入同一密码才能预览与导入。
  */
 
 import { save as pickSavePath } from "@tauri-apps/plugin-dialog";
@@ -158,6 +161,20 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
           <span class="prod-hint">把私钥内容写进文件，导入后即可直接连接</span>
         </span>
       </label>
+      <label class="check-row export-password">
+        <input type="checkbox" data-encrypt />
+        <span>
+          用密码加密导出文件
+          <span class="prod-hint">AES-256-GCM 加密，导入时需要输入同一密码</span>
+        </span>
+      </label>
+      <div class="export-lock" data-lock-fields hidden>
+        <div class="export-lock-row">
+          <input type="password" data-pw placeholder="设置导出密码" autocomplete="new-password" spellcheck="false" />
+          <input type="password" data-pw2 placeholder="再次输入密码" autocomplete="new-password" spellcheck="false" />
+        </div>
+        <div class="field-hint">密码只用于加密本次导出文件，忘记后无法恢复；请单独保管好密码。</div>
+      </div>
       <div class="export-warning" data-warning hidden>
         ${icon("alert", 13)}
         <span data-warning-text></span>
@@ -178,6 +195,10 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
   const filterEl = mask.querySelector<HTMLInputElement>("[data-filter]")!;
   const passwordEl = mask.querySelector<HTMLInputElement>("[data-password]")!;
   const keyEl = mask.querySelector<HTMLInputElement>("[data-key]")!;
+  const encryptEl = mask.querySelector<HTMLInputElement>("[data-encrypt]")!;
+  const lockFieldsEl = mask.querySelector<HTMLElement>("[data-lock-fields]")!;
+  const pwEl = mask.querySelector<HTMLInputElement>("[data-pw]")!;
+  const pw2El = mask.querySelector<HTMLInputElement>("[data-pw2]")!;
   const warningTextEl = mask.querySelector<HTMLElement>("[data-warning-text]")!;
   const warningEl = mask.querySelector<HTMLElement>("[data-warning]")!;
   const exportBtn = mask.querySelector<HTMLButtonElement>("[data-export]")!;
@@ -484,6 +505,20 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
       toast("请先选择要导出的主机", true);
       return;
     }
+    const encrypt = encryptEl.checked;
+    const password = encrypt ? pwEl.value : "";
+    if (encrypt) {
+      if (!password) {
+        toast("请输入导出密码", true);
+        pwEl.focus();
+        return;
+      }
+      if (password !== pw2El.value) {
+        toast("两次输入的密码不一致", true);
+        pw2El.focus();
+        return;
+      }
+    }
 
     let path: string | null = null;
     try {
@@ -502,11 +537,20 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
     exportBtn.disabled = true;
     exportBtn.textContent = "正在导出…";
     try {
-      const report = await api.exportHosts(path, ids, includePassword, includePrivateKey);
+      const report = await api.exportHosts(
+        path,
+        ids,
+        includePassword,
+        includePrivateKey,
+        encrypt ? password : null,
+      );
       close();
-      toast(`已导出 ${report.count} 台主机`);
-      if (report.includePassword || report.includePrivateKey) {
+      toast(`已导出 ${report.count} 台主机${report.encrypted ? "（已加密）" : ""}`);
+      if (report.includePassword || report.includePrivateKey || report.encrypted) {
         const parts: string[] = [];
+        if (report.encrypted) {
+          parts.push("整份文件已用<b>密码加密</b>");
+        }
         if (report.includePassword && report.withPassword) {
           parts.push(`${report.withPassword} 台带<b>明文口令</b>`);
         }
@@ -520,12 +564,15 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
         if (report.missingKey > 0) {
           missing.push(`${report.missingKey} 台读不到私钥`);
         }
+        const advice = report.encrypted
+          ? "导入时需要输入本次设置的密码，请妥善保管文件与密码。"
+          : "文件被拷走就等于凭据泄露，用完请及时删除。";
         void dialog({
           title: "导出完成",
           body: `
             已写入 <code class="export-path">${escapeHtml(report.path)}</code><br /><br />
             共 ${report.count} 台主机${parts.length ? `，其中 ${parts.join("、")}` : ""}。
-            文件被拷走就等于凭据泄露，用完请及时删除。${
+            ${advice}${
               missing.length ? `<br /><br />另有 ${missing.join("、")}，这部分只导出了配置。` : ""
             }`,
           actions: [{ label: "知道了", primary: true }],
@@ -594,7 +641,17 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
   });
 
   function syncWarning(): void {
+    lockFieldsEl.hidden = !encryptEl.checked;
     const lines: string[] = [];
+    if (encryptEl.checked) {
+      lines.push("文件内容会用你设置的密码加密（AES-256-GCM），导入时必须输入同一密码");
+      if (passwordEl.checked || keyEl.checked) {
+        lines.push("明文口令 / 私钥会先放进加密内容里，离开密码无法读取");
+      }
+      warningEl.hidden = false;
+      warningTextEl.innerHTML = `${lines.join("；")}。<b>忘记密码将无法恢复，请妥善保管密码。</b>`;
+      return;
+    }
     if (passwordEl.checked) {
       lines.push("导出文件里的密码是 <b>明文</b>，没有任何加密");
     }
@@ -609,6 +666,10 @@ export function openHostExport(options: HostExportOptions): Promise<void> {
 
   passwordEl.addEventListener("change", syncWarning);
   keyEl.addEventListener("change", syncWarning);
+  encryptEl.addEventListener("change", () => {
+    syncWarning();
+    if (encryptEl.checked) pwEl.focus();
+  });
 
   treeEl.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;

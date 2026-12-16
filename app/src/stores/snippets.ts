@@ -56,6 +56,28 @@ export async function deleteSnippet(id: string): Promise<void> {
   }
 }
 
+/**
+ * 批量改写命令的分组：`rewrite` 返回 null 表示这条不动，返回字符串则覆盖 group。
+ * 用于重命名分组（改写整棵子树的前缀）与删除分组（统一移到上一级）。
+ * 返回实际改动的条数；中途失败也会重新拉一次列表，界面不会停在半截状态。
+ */
+export async function rewriteSnippetGroups(
+  rewrite: (group: string) => string | null,
+): Promise<number> {
+  const changes = items
+    .map((item) => ({ item, next: rewrite(item.group) }))
+    .filter((change): change is { item: Snippet; next: string } => change.next !== null && change.next !== change.item.group);
+  if (!changes.length) return 0;
+  try {
+    for (const { item, next } of changes) {
+      await api.snippetSave({ ...item, group: next });
+    }
+    return changes.length;
+  } finally {
+    await loadSnippets();
+  }
+}
+
 export async function touchSnippet(id: string): Promise<void> {
   try {
     items = await api.snippetTouch(id);

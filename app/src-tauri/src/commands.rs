@@ -212,6 +212,7 @@ pub async fn export_hosts(
     host_ids: Vec<String>,
     include_password: bool,
     include_private_key: bool,
+    password: Option<String>,
 ) -> Result<ExportReport, String> {
     // 锁屏是界面门禁：导出会把口令带到数据目录之外，锁着的时候不该放行
     if state.is_locked() {
@@ -221,6 +222,7 @@ pub async fn export_hosts(
     if path.is_empty() {
         return Err("请选择导出位置".to_string());
     }
+    let password = password.filter(|pw| !pw.is_empty());
     let hosts = state.hosts.lock().unwrap().clone();
     let selected = crate::export::pick_hosts(&hosts, &host_ids);
     if selected.is_empty() {
@@ -234,6 +236,7 @@ pub async fn export_hosts(
             &selected,
             include_password,
             include_private_key,
+            password.as_deref(),
         )
         .map_err(|e| e.to_string())
     })
@@ -242,6 +245,19 @@ pub async fn export_hosts(
 
 // ------------------------------------------------------------------ 主机导入
 
+/// 只读探测文件是不是加密导出件：是的话界面先弹密码框再调 `import_preview`。
+#[tauri::command]
+pub fn import_encrypted(state: State<'_, Arc<AppState>>, path: String) -> Result<bool, String> {
+    if state.is_locked() {
+        return Err("软件已锁定，解锁后再导入".to_string());
+    }
+    let path = path.trim();
+    if path.is_empty() {
+        return Err("请选择要导入的文件".to_string());
+    }
+    crate::import::is_encrypted(std::path::Path::new(path)).map_err(|e| e.to_string())
+}
+
 /// 读一遍导出件，返回预览：能导入哪些、哪些与现有主机重复、哪些条目坏了。
 ///
 /// 只读文件，不动任何状态——界面据此让用户挑，再调 `import_hosts` 真正写入。
@@ -249,6 +265,7 @@ pub async fn export_hosts(
 pub fn import_preview(
     state: State<'_, Arc<AppState>>,
     path: String,
+    password: Option<String>,
 ) -> Result<Preview, String> {
     if state.is_locked() {
         return Err("软件已锁定，解锁后再导入".to_string());
@@ -258,7 +275,8 @@ pub fn import_preview(
         return Err("请选择要导入的文件".to_string());
     }
     let existing = state.hosts.lock().unwrap().clone();
-    crate::import::preview(std::path::Path::new(path), &existing).map_err(|e| e.to_string())
+    crate::import::preview(std::path::Path::new(path), &existing, password.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 /// 把预览里勾选的条目并入主机库。
@@ -273,6 +291,7 @@ pub async fn import_hosts(
     path: String,
     indexes: Vec<usize>,
     mode: ConflictMode,
+    password: Option<String>,
 ) -> Result<ImportReport, String> {
     if state.is_locked() {
         return Err("软件已锁定，解锁后再导入".to_string());
@@ -290,7 +309,7 @@ pub async fn import_hosts(
     let state = local_state(&state);
     blocking(move || {
         let path = std::path::Path::new(&path);
-        let loaded = crate::import::load(path).map_err(|e| e.to_string())?;
+        let loaded = crate::import::load(path, password.as_deref()).map_err(|e| e.to_string())?;
         // 先在副本上算，成功落盘后再替换运行时状态：写盘失败时内存不该先变
         let mut next = state.hosts.lock().unwrap().clone();
         // 口令落点与 `save_host` 保持一致：记住口令 -> 系统密钥环；不记住 -> 本次进程内存。
@@ -1477,6 +1496,7 @@ pub fn snippet_list(state: State<'_, Arc<AppState>>) -> Vec<Snippet> {
 pub fn snippet_save(state: State<'_, Arc<AppState>>, mut snippet: Snippet) -> Result<Snippet, String> {
     snippet.name = snippet.name.trim().to_string();
     snippet.command = snippet.command.trim().to_string();
+    snippet.group = crate::groups::normalize(&snippet.group);
     if snippet.command.is_empty() {
         return Err("命令内容不能为空".to_string());
     }

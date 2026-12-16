@@ -216,7 +216,7 @@ function seed(): MockState {
       id: "sn-3",
       name: "查看 nginx 错误日志",
       command: "tail -n 200 /var/log/nginx/error.log",
-      group: "日志",
+      group: "日志/Web",
       uses: 4,
       createdAt: now - 86400_000,
       lastUsedAt: now - 5400_000,
@@ -224,8 +224,8 @@ function seed(): MockState {
     {
       id: "sn-4",
       name: "重启服务",
-      command: "sudo systemctl restart nginx && systemctl status nginx --no-pager",
-      group: "运维",
+      command: "sudo systemctl restart {{service:nginx}} && systemctl status {{service}} --no-pager",
+      group: "运维/服务",
       uses: 2,
       createdAt: now - 86400_000,
       lastUsedAt: now - 10800_000,
@@ -585,6 +585,7 @@ export function installMockBackend(): void {
             missingKey: 0,
             includePassword,
             includePrivateKey,
+            encrypted: Boolean(a.password),
           };
         }
         case "test_connection":
@@ -592,6 +593,8 @@ export function installMockBackend(): void {
         case "test_host":
           // 草稿试连：不落盘，直接给个耗时
           return 42;
+        case "import_encrypted":
+          return false;
         case "import_preview": {
           // 浏览器预览没有文件系统：给一份固定的预览数据，覆盖「重复 / 同名 / 带口令 / 坏条目」
           const first = state.hosts[0];
@@ -646,6 +649,7 @@ export function installMockBackend(): void {
             exportedAt: new Date().toISOString(),
             includePassword: true,
             includePrivateKey: true,
+            encrypted: false,
             hostCount: previewHosts.length,
             hosts: previewHosts,
             rejected: [{ index: 3, reason: "第 4 条：缺少地址" }],

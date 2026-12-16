@@ -14,21 +14,119 @@
 //!       私钥文件读不到（被删、权限不足、不是文本）时跳过并计数，不整体失败。
 //! * **格式自描述**：`format` + `version` 让将来的导入器认版本，不靠文件名猜。
 //!   v2 起口令为可选明文；v1 的 `passwordHash` 仍能被导入器识别（仅提示，不还原）。
+//! * **可选密码保护（v3 信封）**：用户设置导出密码时，整份 v2 文档先序列化再用
+//!   PBKDF2-HMAC-SHA256 派生密钥 + AES-256-GCM 加密，外层只留 `format/version/encrypted/encryption`
+//!   与少量元信息。导入器看到 `encryption` 就要求输入密码并解密后再解析内层文档。
 
 use std::collections::HashSet;
 use std::path::Path;
 
-use serde::Serialize;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
+use pbkdf2::pbkdf2_hmac;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Sha256;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::model::Host;
 use crate::{log_info, log_warn, secret, store};
 
 /// 格式标识。只在「这份文件是什么」这个意义上用，不参与任何路径计算。
 pub const FORMAT: &str = "causeway.hosts";
-/// v2：默认不含口令/私钥；可选明文口令与明文私钥（v1 只写单向哈希与私钥路径）
-pub const VERSION: u32 = 2;
+/// 明文文档的版本：v2 默认不含口令/私钥；可选明文口令与明文私钥
+pub const PAYLOAD_VERSION: u32 = 2;
+/// 当前支持的最高文件版本：v3 = 加密信封（内层仍是 v2 文档）
+pub const VERSION: u32 = 3;
+
+/// 加密算法标识（写进文件，导入时严格校验，避免悄悄换算法）
+pub const CIPHER: &str = "aes-256-gcm";
+pub const KDF: &str = "pbkdf2-sha256";
+/// PBKDF2 迭代次数：和软件锁同档，兼顾安全与普通机器的解锁耗时
+pub const KDF_ITERATIONS: u32 = 120_000;
+const SALT_LEN: usize = 16;
+const NONCE_LEN: usize = 12;
+
+/// 加密信封里的参数。`ciphertext` 为 base64(AES-GCM 密文 + 16 字节认证标签)。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptionInfo {
+    pub algorithm: String,
+    pub kdf: String,
+    pub iterations: u32,
+    pub salt: String,
+    pub nonce: String,
+    pub ciphertext: String,
+}
+
+/// 用口令加密一段文本，返回信封参数。随机 salt / nonce 每次导出都不同。
+pub fn encrypt_payload(plaintext: &str, password: &str) -> AppResult<EncryptionInfo> {
+    let mut salt = [0u8; SALT_LEN];
+    let mut nonce = [0u8; NONCE_LEN];
+    let mut rng = OsRng;
+    rng.fill_bytes(&mut salt);
+    rng.fill_bytes(&mut nonce);
+    let mut key = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, KDF_ITERATIONS, &mut key);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| AppError::new(format!("加密初始化失败：{e}")))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+        .map_err(|_| AppError::new("加密失败"))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(EncryptionInfo {
+        algorithm: CIPHER.to_string(),
+        kdf: KDF.to_string(),
+        iterations: KDF_ITERATIONS,
+        salt: b64.encode(salt),
+        nonce: b64.encode(nonce),
+        ciphertext: b64.encode(ciphertext),
+    })
+}
+
+/// 用口令解密信封。密码不对 / 文件被改动都会在 GCM 校验处失败。
+pub fn decrypt_payload(info: &EncryptionInfo, password: &str) -> AppResult<String> {
+    if info.algorithm != CIPHER {
+        return Err(AppError::new(format!(
+            "不支持的加密算法：{}（当前仅支持 {CIPHER}）",
+            info.algorithm
+        )));
+    }
+    if info.kdf != KDF {
+        return Err(AppError::new(format!(
+            "不支持的密钥派生方式：{}（当前仅支持 {KDF}）",
+            info.kdf
+        )));
+    }
+    // 外部文件可以随便写迭代次数：夹到合理范围，避免恶意文件拿天文数字拖死界面
+    if !(10_000..=2_000_000).contains(&info.iterations) {
+        return Err(AppError::new("加密参数超出支持范围"));
+    }
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let salt = b64
+        .decode(info.salt.as_bytes())
+        .map_err(|_| AppError::new("加密参数损坏：salt 不是合法 base64"))?;
+    let nonce = b64
+        .decode(info.nonce.as_bytes())
+        .map_err(|_| AppError::new("加密参数损坏：nonce 不是合法 base64"))?;
+    let ciphertext = b64
+        .decode(info.ciphertext.as_bytes())
+        .map_err(|_| AppError::new("加密参数损坏：ciphertext 不是合法 base64"))?;
+    if !(8..=64).contains(&salt.len()) || nonce.len() != NONCE_LEN {
+        return Err(AppError::new("加密参数损坏：salt / nonce 长度不对"));
+    }
+    let mut key = [0u8; 32];
+    pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, info.iterations, &mut key);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|e| AppError::new(format!("解密初始化失败：{e}")))?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(&nonce), ciphertext.as_slice())
+        .map_err(|_| AppError::new("密码错误或文件已损坏"))?;
+    String::from_utf8(plain).map_err(|_| AppError::new("解密结果不是合法的文本"))
+}
 
 /// 导出结果。前端据此提示「几台带了明文口令/私钥、几台读不到」。
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +144,8 @@ pub struct ExportReport {
     pub missing_key: usize,
     pub include_password: bool,
     pub include_private_key: bool,
+    /// 文件是否用导出密码加密（v3 信封）
+    pub encrypted: bool,
 }
 
 #[derive(Serialize)]
@@ -60,6 +160,19 @@ struct Document {
     include_private_key: bool,
     password_format: PasswordFormat,
     hosts: Vec<Value>,
+}
+
+/// v3 加密信封：不暴露任何主机信息（连主机名与数量都只留 host_count）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedDocument {
+    format: &'static str,
+    version: u32,
+    generator: String,
+    exported_at: String,
+    host_count: usize,
+    encrypted: bool,
+    encryption: EncryptionInfo,
 }
 
 #[derive(Serialize)]
@@ -192,7 +305,7 @@ fn build_document(
 
     let document = Document {
         format: FORMAT,
-        version: VERSION,
+        version: PAYLOAD_VERSION,
         generator: format!("Causeway {}", env!("CARGO_PKG_VERSION")),
         exported_at: chrono::Local::now().to_rfc3339(),
         host_count: items.len(),
@@ -205,19 +318,40 @@ fn build_document(
 }
 
 /// 按给定顺序把主机写进 `path`。写入走原子替换，失败时不留下半截文件。
+/// `password` 非空时把整份文档加密成 v3 信封再落盘。
 pub fn export_to_file(
     path: &Path,
     hosts: &[Host],
     include_password: bool,
     include_private_key: bool,
+    password: Option<&str>,
 ) -> AppResult<ExportReport> {
     let (document, tally) = build_document(hosts, include_password, include_private_key);
-    let text = serde_json::to_string_pretty(&document)?;
+    let password = password.filter(|pw| !pw.is_empty());
+    let encrypted = password.is_some();
+    let text = match password {
+        Some(password) => {
+            let inner = serde_json::to_string(&document)?;
+            let encryption = encrypt_payload(&inner, password)?;
+            let envelope = EncryptedDocument {
+                format: FORMAT,
+                version: VERSION,
+                generator: document.generator,
+                exported_at: document.exported_at,
+                host_count: document.host_count,
+                encrypted: true,
+                encryption,
+            };
+            serde_json::to_string_pretty(&envelope)?
+        }
+        None => serde_json::to_string_pretty(&document)?,
+    };
     store::write_atomic(path, &text)?;
     log_info!(
-        "已导出 {} 台主机到 {}（含 {} 条明文口令 / {} 条读不到，{} 份私钥 / {} 份读不到）",
+        "已导出 {} 台主机到 {}（{}，含 {} 条明文口令 / {} 条读不到，{} 份私钥 / {} 份读不到）",
         document.host_count,
         path.display(),
+        if encrypted { "已用密码加密" } else { "未加密" },
         tally.with_password,
         tally.missing_password,
         tally.with_key,
@@ -232,6 +366,7 @@ pub fn export_to_file(
         missing_key: tally.missing_key,
         include_password,
         include_private_key,
+        encrypted,
     })
 }
 
@@ -349,5 +484,50 @@ mod tests {
         let hosts = vec![host("1", false), host("2", false), host("3", false)];
         let picked = pick_hosts(&hosts, &["3".into(), "1".into(), "3".into(), "9".into()]);
         assert_eq!(picked.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["3", "1"]);
+    }
+
+    #[test]
+    fn encrypted_payload_roundtrip_and_wrong_password() {
+        let info = encrypt_payload("{\"hosts\":[]}", "hunter2!").unwrap();
+        assert_eq!(info.algorithm, CIPHER);
+        assert_eq!(info.kdf, KDF);
+        assert_eq!(info.iterations, KDF_ITERATIONS);
+        assert_ne!(info.ciphertext, "{\"hosts\":[]}");
+        assert_eq!(decrypt_payload(&info, "hunter2!").unwrap(), "{\"hosts\":[]}");
+        let err = decrypt_payload(&info, "wrong").unwrap_err().to_string();
+        assert!(err.contains("密码错误"), "错误提示应明确：{err}");
+    }
+
+    #[test]
+    fn export_with_password_writes_envelope_without_plaintext() {
+        let dir = std::env::temp_dir().join("cw-export-encrypted");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts.json");
+        let hosts = vec![host("1", true)];
+        let report = export_to_file(&path, &hosts, false, false, Some("s3cret")).unwrap();
+        assert!(report.encrypted);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\": 3"));
+        assert!(raw.contains("\"encrypted\": true"));
+        assert!(raw.contains(CIPHER));
+        // 主机名与地址都不该以明文出现在加密文件里
+        assert!(!raw.contains("机器1"));
+        assert!(!raw.contains("10.0.0.1"));
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        let info: EncryptionInfo = serde_json::from_value(value["encryption"].clone()).unwrap();
+        let inner = decrypt_payload(&info, "s3cret").unwrap();
+        assert!(inner.contains("机器1"));
+    }
+
+    #[test]
+    fn export_without_password_stays_plaintext_v2() {
+        let dir = std::env::temp_dir().join("cw-export-plain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts.json");
+        let report = export_to_file(&path, &[host("1", false)], false, false, None).unwrap();
+        assert!(!report.encrypted);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"version\": 2"));
+        assert!(!raw.contains("\"encryption\""));
     }
 }

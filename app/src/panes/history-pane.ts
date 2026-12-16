@@ -69,6 +69,8 @@ export function createHistoryPane(ctx: AppContext): PaneInstance {
   let filter = "";
   let view: HistoryView = getPrefs().historyView;
   let copyTimer: number | null = null;
+  /** 按主机分组后折叠的主机组（key 是 hostId，空串代表未关联主机） */
+  const collapsedHosts = new Set<string>();
 
   /* ---------------------------------------------------------- 悬浮气泡 */
 
@@ -102,37 +104,27 @@ export function createHistoryPane(ctx: AppContext): PaneInstance {
     tipEl.style.top = `${Math.round(top)}px`;
   }
 
-  /* ---------------------------------------------------------- 渲染 */
+  /**
+   * 当前聚焦的终端会话主机。
+   *
+   * 只有活动标签是终端页时才返回：这时历史窗格只展示这个主机的命令，
+   * 避免在一台机器上操作时满屏都是别的主机的历史；切到设置/工具页或没有会话时
+   * 返回 null，退回按主机分组的完整视图。
+   */
+  function focusedHost(): { id: string; name: string } | null {
+    const tab = ctx.workspace.activeTab();
+    if (!tab || tab.kind !== "term") return null;
+    const active = ctx.sessions.active();
+    if (!active) return null;
+    return { id: active.hostId || "", name: active.hostName || "当前主机" };
+  }
 
-  function render(): void {
-    hideTip();
-    listEl.classList.toggle("is-cards", view === "card");
-    el.querySelectorAll<HTMLElement>("[data-view]").forEach((button) => {
-      button.classList.toggle("is-active", button.dataset.view === view);
-    });
-
-    const keyword = filter.trim().toLowerCase();
-    const entries = getHistory().filter((entry) => {
-      if (!keyword) return true;
-      return [entry.command, entry.hostName].join(" ").toLowerCase().includes(keyword);
-    });
-
-    if (!entries.length) {
-      listEl.innerHTML = `<div class="pane-empty">${
-        getHistory().length ? "没有匹配的命令" : "执行过的命令会出现在这里，单击复制、双击执行"
-      }</div>`;
-      ctx.layout.refreshHeads();
-      return;
-    }
-
-    listEl.innerHTML = entries
-      .slice(0, 200)
-      .map((entry) => {
-        const failed = typeof entry.exitCode === "number" && entry.exitCode !== 0;
-        // 行视图只留命令与来源（短标签），完整来源说法与元信息都归卡片视图
-        const labels = view === "card" ? SOURCE_LABEL : SOURCE_SHORT;
-        const sourceLabel = labels[entry.source] ?? (view === "card" ? "客户端执行" : "客户端");
-        return `
+  function rowHtml(entry: ReturnType<typeof getHistory>[number]): string {
+    const failed = typeof entry.exitCode === "number" && entry.exitCode !== 0;
+    // 行视图只留命令与来源（短标签），完整来源说法与元信息都归卡片视图
+    const labels = view === "card" ? SOURCE_LABEL : SOURCE_SHORT;
+    const sourceLabel = labels[entry.source] ?? (view === "card" ? "客户端执行" : "客户端");
+    return `
         <div class="cmd-row" data-id="${escapeHtml(entry.id)}">
           <div class="cmd-main">
             <code class="cmd-text">${escapeHtml(entry.command)}</code>
@@ -154,6 +146,83 @@ export function createHistoryPane(ctx: AppContext): PaneInstance {
             <button type="button" class="icon-btn" data-act="remove" title="从历史中删除">${icon("close", 11)}</button>
           </div>
         </div>`;
+  }
+
+  /* ---------------------------------------------------------- 渲染 */
+
+  function render(): void {
+    hideTip();
+    listEl.classList.toggle("is-cards", view === "card");
+    el.querySelectorAll<HTMLElement>("[data-view]").forEach((button) => {
+      button.classList.toggle("is-active", button.dataset.view === view);
+    });
+
+    const keyword = filter.trim().toLowerCase();
+    const focus = focusedHost();
+    const all = getHistory();
+    // 正在访问终端时只看当前聚焦会话所属主机的历史
+    const scoped = focus ? all.filter((entry) => (entry.hostId || "") === focus.id) : all;
+    const entries = scoped.filter((entry) => {
+      if (!keyword) return true;
+      return [entry.command, entry.hostName].join(" ").toLowerCase().includes(keyword);
+    });
+
+    if (!entries.length) {
+      const empty = keyword
+        ? "没有匹配的命令"
+        : focus
+          ? "当前会话主机还没有执行过命令"
+          : "执行过的命令会出现在这里，单击复制、双击执行";
+      listEl.innerHTML = `<div class="pane-empty">${empty}</div>`;
+      ctx.layout.refreshHeads();
+      return;
+    }
+
+    const visible = entries.slice(0, 200);
+
+    if (focus) {
+      listEl.innerHTML = `
+        <div class="hist-scope" title="历史命令跟随当前聚焦的终端会话主机">
+          <span class="hist-scope-icon">${icon("terminal", 12)}</span>
+          <span class="hist-scope-text">仅显示当前会话主机</span>
+          <span class="hist-scope-host">${escapeHtml(focus.name)}</span>
+          <span class="gcount">${visible.length}</span>
+        </div>${visible.map((entry) => rowHtml(entry)).join("")}`;
+      ctx.layout.refreshHeads();
+      return;
+    }
+
+    // 没有聚焦终端时按主机分组：同一 hostId 归一组，组按最近一次使用时间排序（未关联主机的垫底）
+    const groups = new Map<string, { key: string; name: string; entries: typeof entries }>();
+    for (const entry of visible) {
+      const key = entry.hostId || "";
+      let group = groups.get(key);
+      if (!group) {
+        group = { key, name: entry.hostName || "未关联主机", entries: [] };
+        groups.set(key, group);
+      } else if (entry.hostName && (!group.name || group.name === "未关联主机")) {
+        group.name = entry.hostName;
+      }
+      group.entries.push(entry);
+    }
+    const ordered = [...groups.values()].sort(
+      (a, b) => Number(a.key === "") - Number(b.key === ""),
+    );
+    const searching = Boolean(keyword);
+
+    listEl.innerHTML = ordered
+      .map((group) => {
+        const folded = !searching && collapsedHosts.has(group.key);
+        const header = `
+        <div class="hist-group-head" data-host="${escapeHtml(group.key)}" role="button"
+             aria-expanded="${!folded}" title="${escapeHtml(group.name)}">
+          <button type="button" class="hist-group-caret">${icon(folded ? "right" : "down", 12)}</button>
+          <span class="hist-group-icon">${icon("host", 13)}</span>
+          <span class="hist-group-name">${escapeHtml(group.name)}</span>
+          <span class="gcount">${group.entries.length}</span>
+        </div>`;
+        if (folded) return header;
+        return header + group.entries.map((entry) => rowHtml(entry)).join("");
       })
       .join("");
 
@@ -207,6 +276,15 @@ export function createHistoryPane(ctx: AppContext): PaneInstance {
 
   listEl.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
+    const head = target.closest<HTMLElement>(".hist-group-head");
+    if (head) {
+      const key = head.dataset.host ?? "";
+      if (collapsedHosts.has(key)) collapsedHosts.delete(key);
+      else collapsedHosts.add(key);
+      hideTip();
+      render();
+      return;
+    }
     const row = target.closest<HTMLElement>("[data-id]");
     if (!row) return;
     const entry = getHistory().find((item) => item.id === row.dataset.id);
@@ -273,13 +351,17 @@ export function createHistoryPane(ctx: AppContext): PaneInstance {
   window.addEventListener("resize", hideTip);
 
   const off = onHistoryChange(render);
+  // 切标签 / 切换分屏焦点 / 关会话都会改变「当前聚焦会话的主机」，窗格要跟着重算
+  const offSessions = ctx.sessions.onChange(render);
+  const offWorkspace = ctx.workspace.onChange(render);
   render();
 
   return {
     el,
     badge: () => {
-      const total = getHistory().length;
-      return total ? String(total) : "";
+      const focus = focusedHost();
+      const list = focus ? getHistory().filter((entry) => (entry.hostId || "") === focus.id) : getHistory();
+      return list.length ? String(list.length) : "";
     },
     actions: () => [
       {
@@ -303,6 +385,8 @@ export function createHistoryPane(ctx: AppContext): PaneInstance {
       tipEl?.remove();
       tipEl = null;
       off();
+      offSessions();
+      offWorkspace();
     },
   };
 }

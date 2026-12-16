@@ -114,6 +114,7 @@ pub fn run() {
             commands::unlock_host,
             commands::delete_host,
             commands::export_hosts,
+            commands::import_encrypted,
             commands::import_preview,
             commands::import_hosts,
             commands::groups_get,

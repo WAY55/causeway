@@ -5706,3 +5706,451 @@ body.is-locked .app {
 }
 
 
+
+/* ---------------------------------------------------- 导出文件密码加密 */
+.export-lock {
+  margin: -4px 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+}
+
+.export-lock[hidden] {
+  display: none;
+}
+
+.export-lock-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.export-lock-row input {
+  flex: 1 1 160px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+  color: var(--text);
+  font-size: 12px;
+  outline: none;
+}
+
+.export-lock-row input:focus {
+  border-color: var(--accent);
+}
+
+.export-lock .field-hint {
+  margin-top: 6px;
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+/* ---------------------------------------------------- 常用命令：多级文件夹与参数 */
+.snip-folder {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  margin: 2px 0 4px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.snip-folder:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.snip-folder-caret {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.snip-folder-icon {
+  display: inline-flex;
+  color: var(--text-3);
+  flex: none;
+}
+
+.snip-folder-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.dock-bottom .snip-folder {
+  grid-column: 1 / -1;
+  margin-bottom: 0;
+}
+
+.snippet-card {
+  margin-left: calc(var(--snip-depth, 0) * 12px);
+}
+
+.dock-bottom .snippet-card {
+  margin-left: 0;
+}
+
+.snippet-param-cmd {
+  display: block;
+  margin: 0 0 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-sunken);
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------------------------------------------- 历史命令按主机分组 */
+.hist-group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  margin: 4px 0 2px;
+  border-radius: var(--radius-sm);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  background: var(--panel-2);
+}
+
+.hist-group-head:hover {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.hist-group-head:first-child {
+  margin-top: 0;
+}
+
+.hist-group-caret {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.hist-group-icon {
+  display: inline-flex;
+  color: var(--text-3);
+  flex: none;
+}
+
+.hist-group-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pane-list.is-cards .hist-group-head {
+  grid-column: 1 / -1;
+}
+
+/* ---------------------------------------------------- 终端历史补全上拉框 */
+.hist-complete {
+  position: absolute;
+  left: 12px;
+  bottom: 40px;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  min-width: 260px;
+  max-width: min(680px, calc(100% - 24px));
+  max-height: 250px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+  font-size: 12px;
+}
+
+.hist-complete-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 7px;
+  border-radius: var(--radius-xs);
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hist-complete-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.hist-complete-row.is-active {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.hist-complete-index {
+  flex: none;
+  width: 14px;
+  color: var(--text-3);
+  font-size: 10px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.hist-complete-cmd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.hist-complete-cmd mark {
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.hist-complete-foot {
+  display: flex;
+  gap: 10px;
+  padding: 4px 7px 2px;
+  margin-top: 3px;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------- 关于（弹窗与设置页） */
+.modal-body .about-desc,
+.modal-body .about-note,
+.modal-body .about-foot {
+  display: block;
+}
+
+.modal-body .about-desc + .about-desc {
+  margin-top: 8px;
+}
+
+.about-ver {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  margin-left: 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  vertical-align: 1px;
+}
+
+.about-note {
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.modal-body .about-note {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.modal-body .about-foot {
+  margin-top: 8px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.about-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.about-logo {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.about-head-text {
+  min-width: 0;
+}
+
+.about-title {
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.about-tagline {
+  margin-top: 2px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.about-panel .about-desc {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.about-panel .about-note {
+  margin: 8px 0 0;
+}
+
+.about-meta {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.about-row {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.about-key {
+  flex: none;
+  width: 56px;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.about-val {
+  min-width: 0;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* ---------------------------------------------------- 历史命令：聚焦会话主机的范围条 */
+.hist-scope {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px;
+  margin: 0 0 4px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--text-2);
+  font-size: 11.5px;
+  user-select: none;
+}
+
+.hist-scope-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--accent);
+}
+
+.hist-scope-text {
+  flex: none;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+.hist-scope-host {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.pane-list.is-cards .hist-scope {
+  grid-column: 1 / -1;
+}
+
+/* ---------------------------------------------------- 常用命令分组：行内操作与空分组 */
+.snip-folder-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity var(--dur) ease;
+}
+
+.snip-folder:hover .snip-folder-actions,
+.snip-folder:focus-within .snip-folder-actions {
+  opacity: 1;
+}
+
+.snip-folder .icon-btn {
+  width: 18px;
+  height: 18px;
+}
+
+.snip-empty {
+  padding: 2px 0 6px;
+  color: var(--text-3);
+  font-size: 10.5px;
+}
+
+/* 菜单里的禁用项（移动分组里当前所在分组等） */
+.menu button[disabled] {
+  opacity: 0.45;
+  pointer-events: none;
+}

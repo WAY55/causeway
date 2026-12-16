@@ -16,7 +16,7 @@ import { LEVELS, LEVEL_NAME, resolvePermission } from "../permissions";
 import { getPrefs, updatePrefs } from "../prefs";
 import { declaredPaths, displayPath } from "../stores/groups";
 import { applyTheme, systemPrefersLight, THEMES, type ThemeChoice } from "../theme";
-import { dialog, errorText, escapeHtml, toast, type View } from "../ui";
+import { dialog, errorText, escapeHtml, icon, toast, type View } from "../ui";
 import { openHostEditor } from "./host-editor";
 
 const INHERIT_RULE: PermissionRule = { mode: "inherit", level: "askAll" };
@@ -257,11 +257,24 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
       </div>
     </div>
 
-    <div class="panel">
+    <div class="panel about-panel">
       <h3 class="panel-title">关于</h3>
-      <div class="hint">版本 ${escapeHtml(info.version)}</div>
-      <div class="hint">数据目录 <code>${escapeHtml(info.dataDir)}</code></div>
-      <div class="hint">日志 <code>${escapeHtml(info.logPath)}</code></div>
+      <div class="about-head">
+        <span class="about-logo" aria-hidden="true">${icon("terminal", 16)}</span>
+        <div class="about-head-text">
+          <div class="about-title">Causeway <span class="about-ver">v${escapeHtml(info.version)}</span></div>
+          <div class="about-tagline">跨平台 SSH 工作台 · 本地 MCP 服务</div>
+        </div>
+      </div>
+      <p class="about-desc">
+        用标签与分屏同时管理多台主机，集成多级分组、常用命令与参数占位符、SFTP 文件管理、
+        ZMODEM 传输和按主机隔离的命令历史；内置本地 MCP 服务，供 AI 客户端在权限管控下调用终端与文件能力。
+      </p>
+      <p class="about-note">窗格布局、主题和历史记录只保存在本机；登录口令仅写入系统密钥环，不以明文落盘。</p>
+      <div class="about-meta">
+        <div class="about-row"><span class="about-key">数据目录</span><code class="about-val">${escapeHtml(info.dataDir)}</code></div>
+        <div class="about-row"><span class="about-key">日志</span><code class="about-val">${escapeHtml(info.logPath)}</code></div>
+      </div>
     </div>
 
     <div class="settings-bar">

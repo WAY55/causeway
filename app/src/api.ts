@@ -254,6 +254,8 @@ export interface HostExportReport {
   includePassword: boolean;
   /** 文件里是否含私钥内容 */
   includePrivateKey: boolean;
+  /** 文件是否用导出密码加密（v3 信封） */
+  encrypted: boolean;
 }
 
 /** 文件里这台主机的口令形态 */
@@ -297,6 +299,8 @@ export interface ImportPreview {
   includePassword: boolean;
   /** 文件里是否含私钥内容 */
   includePrivateKey: boolean;
+  /** 文件是加密导出件（v3） */
+  encrypted: boolean;
   hostCount: number;
   hosts: ImportPreviewHost[];
   rejected: ImportRejected[];
@@ -340,24 +344,34 @@ export const api = {
    * 导出选中的主机到指定路径。
    * 默认不带任何敏感项；includePassword 为 true 时写入的是**明文口令**，
    * includePrivateKey 为 true 时把私钥**内容**写进文件（导入侧落成 keys/<id>.pem）。
+   * password 非空时整份文件用密码加密（AES-256-GCM）。
    */
   exportHosts: (
     path: string,
     hostIds: string[],
     includePassword: boolean,
     includePrivateKey: boolean,
+    password: string | null = null,
   ) =>
     invoke<HostExportReport>("export_hosts", {
       path,
       hostIds,
       includePassword,
       includePrivateKey,
+      password,
     }),
-  /** 只读文件：算出能导入哪些、哪些与现有主机重复 */
-  importPreview: (path: string) => invoke<ImportPreview>("import_preview", { path }),
+  /** 只读探测：文件是否加密（是的话先向用户要密码） */
+  importEncrypted: (path: string) => invoke<boolean>("import_encrypted", { path }),
+  /** 只读文件：算出能导入哪些、哪些与现有主机重复；加密文件需提供密码 */
+  importPreview: (path: string, password: string | null = null) =>
+    invoke<ImportPreview>("import_preview", { path, password }),
   /** 把预览里勾选的条目真正写入主机库 */
-  importHosts: (path: string, indexes: number[], mode: ImportConflictMode) =>
-    invoke<ImportReport>("import_hosts", { path, indexes, mode }),
+  importHosts: (
+    path: string,
+    indexes: number[],
+    mode: ImportConflictMode,
+    password: string | null = null,
+  ) => invoke<ImportReport>("import_hosts", { path, indexes, mode, password }),
 
   /** 分组树：只读快照，增删改名都由后端同时改写主机与分组级权限 */
   groupsGet: () => invoke<GroupBook>("groups_get"),

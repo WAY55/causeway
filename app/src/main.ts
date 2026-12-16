@@ -796,12 +796,19 @@ function showShortcuts(): void {
 }
 
 function showAbout(): void {
-  void dialog({
-    title: "关于 Causeway",
-    body: `以标签为中心的 SSH 工作台：多会话并行、命令与 SFTP 工具页、本地 MCP 服务供 AI 客户端调用。
-      <br /><br />窗格排版、主题与历史记录都保存在本机；登录口令只写入系统密钥环，不落磁盘明文。`,
-    actions: [{ label: "关闭", primary: true }],
-  });
+  void (async () => {
+    const info = await api.appInfo().catch(() => null);
+    const version = info?.version?.trim() ?? "";
+    void dialog({
+      title: "关于 Causeway",
+      body: `
+        <span class="about-desc">跨平台 SSH 工作台：用标签与分屏同时管理多台主机，集成多级分组、常用命令与参数占位符、SFTP 文件管理、ZMODEM 传输和按主机隔离的命令历史。</span>
+        <span class="about-desc">内置本地 MCP 服务，供 AI 客户端在权限管控下调用终端与文件能力。</span>
+        <span class="about-note">窗格布局、主题和历史记录只保存在本机；登录口令仅写入系统密钥环，不以明文落盘。</span>
+        <span class="about-foot">${version ? `当前版本 <span class="about-ver">v${escapeHtml(version)}</span>` : ""}</span>`,
+      actions: [{ label: "关闭", primary: true }],
+    });
+  })();
 }
 
 /* ------------------------------------------------------------------ 主机选择 */

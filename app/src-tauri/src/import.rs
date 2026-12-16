@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
-use crate::export::{FORMAT, VERSION};
+use crate::export::{EncryptionInfo, FORMAT, VERSION};
 use crate::groups;
 use crate::model::{AuthKind, Host};
 use crate::perm::PermissionRule;
@@ -56,6 +56,9 @@ struct Document {
     include_password: bool,
     #[serde(default)]
     include_private_key: bool,
+    /// v3 加密信封：存在时 `hosts` 为空，真正的内容在解密后的内层文档里
+    #[serde(default)]
+    encryption: Option<EncryptionInfo>,
     #[serde(default)]
     hosts: Vec<Value>,
 }
@@ -139,12 +142,15 @@ impl HostRecord {
 }
 
 /// 解析后的整份文件
+#[derive(Debug)]
 pub struct Loaded {
     pub generator: String,
     pub exported_at: String,
     pub include_password: bool,
     pub include_private_key: bool,
     pub version: u32,
+    /// 文件是 v3 加密信封（已用密码解开）
+    pub encrypted: bool,
     /// 与文件 `hosts[]` 一一对应，下标就是前端勾选时传回来的 index
     pub records: Vec<Result<HostRecord, String>>,
 }
@@ -186,6 +192,8 @@ pub struct Preview {
     pub exported_at: String,
     pub include_password: bool,
     pub include_private_key: bool,
+    /// 文件是加密导出件（v3）
+    pub encrypted: bool,
     pub host_count: usize,
     pub hosts: Vec<PreviewHost>,
     pub rejected: Vec<Rejected>,
@@ -232,15 +240,15 @@ pub struct ImportReport {
     pub key_failed: usize,
 }
 
-pub fn load(path: &Path) -> AppResult<Loaded> {
+fn read_raw(path: &Path) -> AppResult<String> {
     let meta = fs::metadata(path).map_err(|e| AppError::new(format!("打不开文件：{e}")))?;
     if meta.len() > MAX_BYTES {
         return Err(AppError::new("文件超过 16 MB，看起来不是主机导出件"));
     }
-    let raw = fs::read_to_string(path).map_err(|e| AppError::new(format!("读取文件失败：{e}")))?;
-    let document: Document = serde_json::from_str(&raw)
-        .map_err(|e| AppError::new(format!("不是合法的 JSON：{e}")))?;
+    fs::read_to_string(path).map_err(|e| AppError::new(format!("读取文件失败：{e}")))
+}
 
+fn check_format(document: &Document) -> AppResult<()> {
     if document.format.is_empty() {
         return Err(AppError::new(
             "缺少 format 字段，不是 Causeway 的主机导出文件",
@@ -258,6 +266,51 @@ pub fn load(path: &Path) -> AppResult<Loaded> {
             document.version
         )));
     }
+    Ok(())
+}
+
+/// 文件是不是 v3 加密信封（界面据此决定先弹密码框，再调 `import_preview`）。
+pub fn is_encrypted(path: &Path) -> AppResult<bool> {
+    let raw = read_raw(path)?;
+    let value: Value =
+        serde_json::from_str(&raw).map_err(|e| AppError::new(format!("不是合法的 JSON：{e}")))?;
+    let format = value.get("format").and_then(Value::as_str).unwrap_or("");
+    if format.is_empty() {
+        return Err(AppError::new(
+            "缺少 format 字段，不是 Causeway 的主机导出文件",
+        ));
+    }
+    if format != FORMAT {
+        return Err(AppError::new(format!(
+            "不是 Causeway 的主机导出文件（format={format}）"
+        )));
+    }
+    Ok(value
+        .get("encryption")
+        .map(|item| !item.is_null())
+        .unwrap_or(false))
+}
+
+/// 读文件并解析成记录。`password` 只对 v3 加密信封有意义；
+/// 没给密码或密码不对时返回可读的错误（界面据此重试输入）。
+pub fn load(path: &Path, password: Option<&str>) -> AppResult<Loaded> {
+    let raw = read_raw(path)?;
+    let mut document: Document = serde_json::from_str(&raw)
+        .map_err(|e| AppError::new(format!("不是合法的 JSON：{e}")))?;
+    check_format(&document)?;
+
+    let mut encrypted = false;
+    if let Some(info) = document.encryption.as_ref() {
+        encrypted = true;
+        let password = password
+            .filter(|pw| !pw.is_empty())
+            .ok_or_else(|| AppError::new("文件已加密，请输入导出时设置的密码"))?;
+        let plain = crate::export::decrypt_payload(info, password)?;
+        let inner: Document = serde_json::from_str(&plain)
+            .map_err(|e| AppError::new(format!("解密后的内容不是合法的主机导出数据：{e}")))?;
+        check_format(&inner)?;
+        document = inner;
+    }
 
     let records = document
         .hosts
@@ -272,6 +325,7 @@ pub fn load(path: &Path) -> AppResult<Loaded> {
         include_password: document.include_password,
         include_private_key: document.include_private_key,
         version: document.version,
+        encrypted,
         records,
     })
 }
@@ -315,8 +369,8 @@ fn same_machine(existing: &Host, record: &HostRecord) -> bool {
         && existing.name.trim().eq_ignore_ascii_case(&record.name)
 }
 
-pub fn preview(path: &Path, existing: &[Host]) -> AppResult<Preview> {
-    let loaded = load(path)?;
+pub fn preview(path: &Path, existing: &[Host], password: Option<&str>) -> AppResult<Preview> {
+    let loaded = load(path, password)?;
     let mut hosts = Vec::new();
     let mut rejected = Vec::new();
     for (index, item) in loaded.records.into_iter().enumerate() {
@@ -347,6 +401,7 @@ pub fn preview(path: &Path, existing: &[Host]) -> AppResult<Preview> {
         exported_at: loaded.exported_at,
         include_password: loaded.include_password,
         include_private_key: loaded.include_private_key,
+        encrypted: loaded.encrypted,
         host_count: hosts.len(),
         hosts,
         rejected,
@@ -573,6 +628,7 @@ mod tests {
             include_password: true,
             include_private_key: false,
             version: VERSION,
+            encrypted: false,
             records,
         }
     }
@@ -903,5 +959,31 @@ mod tests {
             |_: &mut Host, _: &str| true,
         );
         assert_eq!(report.added, 1);
+    }
+
+    #[test]
+    fn encrypted_export_requires_password_and_previews_after_decrypt() {
+        let dir = std::env::temp_dir().join("cw-import-encrypted");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts.json");
+        let mut host = existing("生产 Web", "10.0.0.1");
+        host.has_password = false;
+        let report =
+            crate::export::export_to_file(&path, &[host], false, false, Some("pw-123")).unwrap();
+        assert!(report.encrypted);
+        assert!(is_encrypted(&path).unwrap());
+
+        let err = load(&path, None).unwrap_err().to_string();
+        assert!(err.contains("已加密"), "{err}");
+        let err = load(&path, Some("wrong")).unwrap_err().to_string();
+        assert!(err.contains("密码错误"), "{err}");
+
+        let loaded = load(&path, Some("pw-123")).unwrap();
+        assert!(loaded.encrypted);
+        assert_eq!(loaded.records.len(), 1);
+        let preview = preview(&path, &[], Some("pw-123")).unwrap();
+        assert!(preview.encrypted);
+        assert_eq!(preview.hosts.len(), 1);
+        assert_eq!(preview.hosts[0].name, "生产 Web");
     }
 }

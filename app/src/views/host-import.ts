@@ -17,7 +17,7 @@ import {
   type ImportPreviewHost,
 } from "../api";
 import { displayPath } from "../stores/groups";
-import { escapeHtml, errorText, icon, toast } from "../ui";
+import { dialog, escapeHtml, errorText, icon, toast } from "../ui";
 
 export interface HostImportOptions {
   /** 导入成功后由外壳刷新主机与分组树 */
@@ -61,9 +61,37 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
   const path = Array.isArray(picked) ? picked[0] : picked;
   if (!path) return;
 
-  let preview: ImportPreview;
+  let preview!: ImportPreview;
+  /** 加密文件的密码：预览时已校验通过，真正导入时再传一次用于解密 */
+  let password: string | null = null;
   try {
-    preview = await api.importPreview(path);
+    const encrypted = await api.importEncrypted(path);
+    if (!encrypted) {
+      preview = await api.importPreview(path);
+    } else {
+      let hint = "该文件已加密，请输入导出时设置的密码。";
+      for (;;) {
+        const result = await dialog({
+          title: "输入导出密码",
+          body: escapeHtml(hint),
+          fields: [{ id: "password", label: "导出密码", secret: true }],
+          actions: [{ label: "取消" }, { label: "解锁", primary: true }],
+        });
+        if (!result || result.action === "取消") return;
+        const entered = result.values.password ?? "";
+        if (!entered) {
+          hint = "密码不能为空，请重新输入。";
+          continue;
+        }
+        try {
+          preview = await api.importPreview(path, entered);
+          password = entered;
+          break;
+        } catch (error) {
+          hint = `解锁失败：${errorText(error)}`;
+        }
+      }
+    }
   } catch (error) {
     toast(errorText(error), true);
     return;
@@ -166,6 +194,7 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
   const importBtn = mask.querySelector<HTMLButtonElement>("[data-import]")!;
 
   const metaParts = [`共 ${preview.hostCount} 台`];
+  if (preview.encrypted) metaParts.push("已用密码加密");
   if (preview.generator) metaParts.push(preview.generator);
   if (preview.exportedAt) metaParts.push(`导出于 ${stampText(preview.exportedAt)}`);
   metaParts.push(plaintextCount ? `含 ${plaintextCount} 条明文口令` : "未包含密码");
@@ -285,7 +314,7 @@ export async function openHostImport(options: HostImportOptions = {}): Promise<v
     importBtn.disabled = true;
     importBtn.textContent = "正在导入…";
     try {
-      const report = await api.importHosts(path, indexes, mode);
+      const report = await api.importHosts(path, indexes, mode, password);
       close();
       const extra: string[] = [];
       if (report.replaced) extra.push(`覆盖 ${report.replaced} 台`);

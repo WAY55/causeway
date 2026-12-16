@@ -27,7 +27,7 @@ import {
 } from "./api";
 import { clearPainted, findMatches, paintHighlights } from "./highlight-paint";
 import { getPrefs, onPrefsChange } from "./prefs";
-import { pushHistory } from "./stores/history";
+import { getHistory, pushHistory } from "./stores/history";
 import { addHighlight, type AddResult } from "./stores/highlights";
 import { detectTerminal, resolveTheme, terminalTheme, type TerminalProfile } from "./theme";
 import { dialog, errorText, escapeHtml, toast } from "./ui";
@@ -66,6 +66,25 @@ interface TermEntry {
   painted: IDecoration[];
   /** 高亮重画的去抖定时器 */
   paintTimer: number;
+  /** 历史命令模糊补全的上拉框状态；null = 未展开 */
+  complete: CompletionState | null;
+  /** 上拉框 DOM（挂在 .term-item 里，随终端一起隐藏） */
+  completeEl: HTMLDivElement | null;
+}
+
+/** 一条模糊匹配结果（只记当前主机历史里的单行命令） */
+interface CompletionItem {
+  command: string;
+  positions: number[];
+  score: number;
+  order: number;
+}
+
+interface CompletionState {
+  items: CompletionItem[];
+  /** 当前高亮下标；-1 表示还没用方向键选过 */
+  index: number;
+  query: string;
 }
 
 type Listener = () => void;
@@ -105,7 +124,10 @@ class LineTracker {
         // 换行与转义序列（方向键等）不进入缓冲：
         // 光标移动会让缓冲与屏幕上真正的一行不完全一致，宁可少记也不记脏数据
       } else if (code === 127 || code === 8) {
-        this.buffer = this.buffer.slice(0, -1);
+        // 按码点退格：CJK / emoji 不能被切掉半个代理对
+        const chars = Array.from(this.buffer);
+        chars.pop();
+        this.buffer = chars.join("");
       } else if (code === 3 || code === 21) {
         this.buffer = "";
       } else if (code >= 32) {
@@ -120,6 +142,134 @@ class LineTracker {
 const COMMAND_MARK_LIMIT = 200;
 /** 高亮重画的去抖：输出刷屏时不能每个 chunk 都全量扫一遍缓冲区 */
 const PAINT_DEBOUNCE = 360;
+/** 历史补全上拉框最多显示几条 */
+const COMPLETION_LIMIT = 8;
+
+/** 匹配档位：命令开头严格前缀 > 首部模糊前缀 > 词首前缀 */
+const SCORE_PREFIX = 3000;
+const SCORE_HEAD_FUZZY = 1500;
+const SCORE_WORD = 800;
+
+/**
+ * 历史命令补全的匹配规则。
+ *
+ * 只认三种「有据可循」的命中，不再在整条命令里随便找子序列：
+ * 1. 命令开头就是输入（git st → git status）—— 最可信；
+ * 2. 首部模糊前缀：必须从命令第一个字符起按顺序命中，且跳过的字符有上限
+ *    （gst → git status），不允许跨大半条命令东拼西凑；
+ * 3. 词首前缀：输入是命令里某个词的开头（nginx → sudo systemctl restart nginx）。
+ * 命中的字符下标用于上拉框高亮；已经完整输入的命令不再提示。
+ */
+function matchHistory(query: string, command: string): { score: number; positions: number[] } | null {
+  const q = query.trim();
+  const text = command;
+  if (!q || !text) return null;
+  const lowerQ = q.toLowerCase();
+  const lowerT = text.toLowerCase();
+  if (lowerT === lowerQ) return null;
+  const aligned = lowerQ.length === q.length && lowerT.length === text.length;
+  const head = (length: number, offset = 0): number[] =>
+    aligned ? Array.from({ length }, (_, i) => offset + i) : [];
+
+  // 1) 命令开头严格前缀
+  if (lowerT.startsWith(lowerQ)) {
+    return { score: SCORE_PREFIX, positions: head(q.length) };
+  }
+
+  const bare = !/\s/.test(q);
+
+  // 2) 首部模糊前缀（单字符 / 两字符太容易乱配，至少 3 个字符才启用）
+  if (bare && q.length >= 3) {
+    const positions = anchoredFuzzy(lowerQ, lowerT);
+    if (positions) {
+      const last = positions[positions.length - 1];
+      const skipped = last + 1 - positions.length;
+      return { score: SCORE_HEAD_FUZZY - skipped * 12 - last, positions: aligned ? positions : [] };
+    }
+  }
+
+  // 3) 词首前缀：输入词是命令里某个词的开头（至少 2 个字符）
+  if (bare && q.length >= 2) {
+    const at = tokenStartWith(lowerQ, lowerT);
+    if (at >= 0) {
+      return { score: SCORE_WORD - Math.min(at, 60) * 0.5, positions: head(q.length, at) };
+    }
+  }
+  return null;
+}
+
+/**
+ * 首部模糊匹配：q[0] 必须落在命令首字符，其余字符按顺序在命令前段找到。
+ * 相邻命中之间最多跳 4 个字符、累计最多跳 5 个，整个命中跨度不超过 q 的两倍加 2。
+ */
+function anchoredFuzzy(q: string, t: string): number[] | null {
+  if (!q || q[0] !== t[0]) return null;
+  const positions = [0];
+  let from = 1;
+  let skipped = 0;
+  for (let i = 1; i < q.length; i += 1) {
+    let found = -1;
+    const limit = Math.min(t.length - 1, from + 4);
+    for (let k = from; k <= limit; k += 1) {
+      if (t[k] === q[i]) {
+        found = k;
+        break;
+      }
+    }
+    if (found < 0) return null;
+    skipped += found - from;
+    if (skipped > 5) return null;
+    positions.push(found);
+    from = found + 1;
+  }
+  const span = positions[positions.length - 1] + 1;
+  if (span > q.length * 2 + 2) return null;
+  return positions;
+}
+
+/** 找到某个以空白分隔的词，它的开头就是 q；返回词首下标，找不到返回 -1 */
+function tokenStartWith(q: string, t: string): number {
+  for (let i = 1; i < t.length; i += 1) {
+    if (!/\s/.test(t[i - 1])) continue;
+    if (t.startsWith(q, i)) return i;
+  }
+  return -1;
+}
+
+/** 只从当前主机的历史里找候选：按主机隔离，且同一命令只留最近一条 */
+function fuzzyHistory(query: string, hostId: string, limit: number): CompletionItem[] {
+  // 连续空白按一个空格算：git  st 与 git st 同样能补全
+  const q = query.trim().replace(/\s+/g, " ");
+  if (!q) return [];
+  const matches: CompletionItem[] = [];
+  const seen = new Set<string>();
+  const entries = getHistory();
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if ((entry.hostId || "") !== (hostId || "")) continue;
+    const command = entry.command.trim();
+    if (!command || command.includes("\n") || command.includes("\r")) continue;
+    if (seen.has(command)) continue;
+    seen.add(command);
+    const hit = matchHistory(q, command);
+    if (!hit) continue;
+    matches.push({ command, positions: hit.positions, score: hit.score, order: i });
+  }
+  matches.sort((a, b) => b.score - a.score || a.order - b.order);
+  return matches.slice(0, limit);
+}
+
+/** 把命令里命中的字符包进 <mark>，其余按原样转义 */
+function highlightCommand(command: string, positions: number[]): string {
+  if (!positions.length) return escapeHtml(command);
+  const hits = new Set(positions);
+  let out = "";
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = escapeHtml(command[i]);
+    out += hits.has(i) ? `<mark>${ch}</mark>` : ch;
+  }
+  return out;
+}
 
 /**
  * 掐掉行首的提示符。
@@ -270,7 +420,10 @@ export class Sessions {
     this.pool = pool;
     for (const entry of this.terms.values()) pool.appendChild(entry.el);
     if (!this.observer) {
-      this.observer = new ResizeObserver(() => this.fitActive());
+      this.observer = new ResizeObserver(() => {
+        this.fitActive();
+        this.repositionCompletions();
+      });
       this.observer.observe(pool);
     }
   }
@@ -537,6 +690,214 @@ export class Sessions {
     return stripPrompt(line.translateToString(true, 0, buffer.cursorX).trim());
   }
 
+  /* -------------------------------------------------- 历史命令补全 */
+
+  /** 收起上拉框（不动终端里的输入内容） */
+  private hideCompletion(id: string): void {
+    const entry = this.terms.get(id);
+    if (!entry) return;
+    entry.complete = null;
+    if (entry.completeEl) {
+      entry.completeEl.remove();
+      entry.completeEl = null;
+    }
+  }
+
+  /** 按当前输入行重新计算模糊匹配并画出上拉框；输入被清空/没有命中就收起 */
+  private refreshCompletion(id: string, data: string): void {
+    const entry = this.terms.get(id);
+    if (!entry) return;
+    if (entry.zmodem.isBusy() || entry.replaying || entry.term.buffer.active.type !== "normal") {
+      this.hideCompletion(id);
+      return;
+    }
+    // 方向键 / Tab / Ctrl 组合等控制字符会破坏「行缓冲 = 当前输入」的假设：直接收起。
+    // 退格 0x7f 例外，它只是删字符，输入行仍可信。
+    for (const ch of data) {
+      const code = ch.codePointAt(0) ?? 0;
+      if (code < 32) {
+        this.hideCompletion(id);
+        return;
+      }
+    }
+    const record = this.records.get(id);
+    if (!record || record.status === "closed") {
+      this.hideCompletion(id);
+      return;
+    }
+    const query = entry.tracker.pending().trim();
+    if (!query) {
+      this.hideCompletion(id);
+      return;
+    }
+    const items = fuzzyHistory(query, record.hostId, COMPLETION_LIMIT);
+    if (!items.length) {
+      this.hideCompletion(id);
+      return;
+    }
+    entry.complete = { items, index: -1, query };
+    this.renderCompletion(entry);
+  }
+
+  private renderCompletion(entry: TermEntry): void {
+    const state = entry.complete;
+    if (!state || !state.items.length) {
+      if (entry.completeEl) {
+        entry.completeEl.remove();
+        entry.completeEl = null;
+      }
+      return;
+    }
+    if (!entry.completeEl) {
+      const box = document.createElement("div");
+      box.className = "hist-complete";
+      box.setAttribute("role", "listbox");
+      box.setAttribute("aria-label", "历史命令补全");
+      // 鼠标操作不抢走终端焦点
+      box.addEventListener("mousedown", (event) => event.preventDefault());
+      box.addEventListener("click", (event) => {
+        const row = (event.target as HTMLElement).closest<HTMLElement>("[data-i]");
+        if (!row) return;
+        this.acceptCompletion(entry.id, Number(row.dataset.i));
+      });
+      entry.el.appendChild(box);
+      entry.completeEl = box;
+    }
+    const rows = state.items
+      .map((item, index) => {
+        const active = index === state.index;
+        return `
+          <div class="hist-complete-row${active ? " is-active" : ""}" data-i="${index}"
+               role="option" aria-selected="${active}">
+            <span class="hist-complete-index">${index + 1}</span>
+            <span class="hist-complete-cmd">${highlightCommand(item.command, item.positions)}</span>
+          </div>`;
+      })
+      .join("");
+    entry.completeEl.innerHTML = `${rows}
+      <div class="hist-complete-foot">
+        <span>↑↓ 选择</span><span>Enter / Tab / Alt+Enter 填入</span><span>Esc 关闭</span>
+      </div>`;
+    entry.completeEl.querySelector<HTMLElement>(".is-active")?.scrollIntoView({ block: "nearest" });
+    this.positionCompletion(entry);
+  }
+
+  /**
+   * 按输入行（光标）在终端里的实际位置决定上拉框朝上还是朝下：
+   * 光标在终端上半屏 → 向下展开；在下半屏 → 向上展开。
+   * 两边都能放下时选空间更大的一边，只有一边放得下就用那边；
+   * 都放不下也选空间大的一边并压缩高度，保证菜单不盖住输入行、不超出终端。
+   */
+  private positionCompletion(entry: TermEntry): void {
+    const box = entry.completeEl;
+    if (!box) return;
+    const screen = entry.term.element?.querySelector<HTMLElement>(".xterm-screen");
+    const host = entry.el.getBoundingClientRect();
+    if (!screen || host.width <= 0 || host.height <= 0) return;
+    const rect = screen.getBoundingClientRect();
+    const cols = Math.max(1, entry.term.cols);
+    const rows = Math.max(1, entry.term.rows);
+    const cellW = rect.width / cols;
+    const cellH = rect.height / rows;
+    const screenTop = rect.top - host.top;
+    const screenBottom = rect.bottom - host.top;
+    const screenLeft = rect.left - host.left;
+    const screenRight = rect.right - host.left;
+
+    // 优先用屏幕上的光标元素取真实位置：它已经处理了行高、字体度量与滚轮偏移；
+    // 取不到时再按缓冲区行号换算（cursorY 是绝对行号，要减去视口顶行 baseY）。
+    const cursorEl = entry.term.element?.querySelector<HTMLElement>(".xterm-cursor");
+    let cursorTop: number;
+    let cursorBottom: number;
+    let cursorLeft: number;
+    if (cursorEl) {
+      const cr = cursorEl.getBoundingClientRect();
+      cursorTop = Math.min(screenBottom - 1, Math.max(screenTop, cr.top - host.top));
+      cursorBottom = cursorTop + (cr.height || cellH);
+      cursorLeft = Math.min(screenRight - 1, Math.max(screenLeft, cr.left - host.left));
+    } else {
+      const buffer = entry.term.buffer.active;
+      const cursorRow = Math.min(rows - 1, Math.max(0, buffer.cursorY - buffer.baseY));
+      const cursorCol = Math.min(cols - 1, Math.max(0, buffer.cursorX));
+      cursorTop = screenTop + cursorRow * cellH;
+      cursorBottom = cursorTop + cellH;
+      cursorLeft = screenLeft + cursorCol * cellW;
+    }
+    const margin = 8;
+    const gap = 4;
+    const MAX_H = 250;
+
+    // 水平方向：优先对齐光标，超出终端时夹在屏幕范围内
+    const boxW = box.offsetWidth || 280;
+    const left = Math.min(
+      Math.max(screenLeft + margin, cursorLeft),
+      Math.max(screenLeft + margin, screenRight - boxW - margin),
+    );
+    box.style.left = `${Math.round(left)}px`;
+
+    // 菜单的自然高度（scrollHeight 含 padding；上一轮内联的 max-height 不影响它）
+    const natural = Math.min(MAX_H, Math.ceil(box.scrollHeight) + 2);
+    const above = Math.max(0, cursorTop - screenTop - gap);
+    const below = Math.max(0, screenBottom - cursorBottom - gap);
+    const fitsAbove = above >= natural;
+    const fitsBelow = below >= natural;
+    const placeAbove = fitsAbove && fitsBelow
+      ? above >= below
+      : fitsAbove || (!fitsBelow && above >= below);
+
+    box.dataset.placement = placeAbove ? "above" : "below";
+    if (placeAbove) {
+      box.style.top = "auto";
+      box.style.bottom = `${Math.round(host.height - cursorTop + gap)}px`;
+    } else {
+      box.style.bottom = "auto";
+      box.style.top = `${Math.round(cursorBottom + gap)}px`;
+    }
+    const room = placeAbove ? above : below;
+    box.style.maxHeight = `${Math.max(0, Math.min(MAX_H, Math.floor(room)))}px`;
+    // 选中项滚进可视区（菜单高度变了以后，原来的位置可能把它裁掉）
+    box.querySelector<HTMLElement>(".is-active")?.scrollIntoView({ block: "nearest" });
+  }
+
+  /** 终端缩放 / 滚动后，仍展开的上拉框跟着输入行重新定位 */
+  private repositionCompletions(): void {
+    for (const entry of this.terms.values()) {
+      if (entry.completeEl) this.positionCompletion(entry);
+    }
+  }
+
+  private moveCompletion(id: string, delta: number): void {
+    const entry = this.terms.get(id);
+    const state = entry?.complete;
+    if (!entry || !state || !state.items.length) return;
+    const count = state.items.length;
+    if (state.index < 0) state.index = delta > 0 ? 0 : count - 1;
+    else state.index = (state.index + delta + count) % count;
+    this.renderCompletion(entry);
+  }
+
+  /** 把选中的历史命令填进当前输入行（不回车，用户确认后再按回车执行） */
+  private acceptCompletion(id: string, pick?: number): void {
+    const entry = this.terms.get(id);
+    const state = entry?.complete;
+    if (!entry || !state) return;
+    const index = pick ?? (state.index >= 0 ? state.index : 0);
+    const item = state.items[index];
+    if (!item) return;
+    this.hideCompletion(id);
+    const record = this.records.get(id);
+    if (!record || record.status === "closed" || entry.zmodem.isBusy()) return;
+    const current = entry.tracker.pending();
+    // 退格删掉已输入的内容再写入候选命令；只走 pty 写入，不额外回车
+    const payload = "\x7f".repeat(Array.from(current).length) + item.command;
+    void api
+      .shellWrite(id, bytesToBase64(new TextEncoder().encode(payload)))
+      .catch(() => undefined);
+    // 同步行缓冲：退格与写入都按普通输入喂一遍，后续补全仍以真实输入为准
+    entry.tracker.feed(payload);
+    entry.term.focus();
+  }
+
   /** 从系统剪贴板粘贴（读不到就提示，不静默失败） */
   async pasteFromClipboard(id: string): Promise<void> {
     let text = "";
@@ -752,6 +1113,9 @@ export class Sessions {
       clearPainted(entry.painted);
       for (const mark of entry.commandMarks) mark.dispose();
       entry.commandMarks = [];
+      entry.completeEl?.remove();
+      entry.completeEl = null;
+      entry.complete = null;
     }
     entry?.zmodem.dispose();
     entry?.term.dispose();
@@ -895,6 +1259,8 @@ export class Sessions {
       commandCursor: null,
       painted: [],
       paintTimer: 0,
+      complete: null,
+      completeEl: null,
     };
     this.terms.set(id, entry);
 
@@ -925,6 +1291,41 @@ export class Sessions {
         action();
         return false;
       };
+
+      const completionOpen = Boolean(entry.complete?.items.length);
+
+      // Alt+Enter / Alt+→：自动填入历史补全当前高亮项（没选就取第一条）；
+      // 上拉框还没打开时先按当前输入现算一次
+      if (event.altKey && !mod && !shift && (key === "Enter" || key === "ArrowRight")) {
+        if (!completionOpen) this.refreshCompletion(id, "");
+        if (entry.complete?.items.length) return run(() => this.acceptCompletion(id));
+        return false;
+      }
+      // Alt+1…9：直接填入对应序号的候选
+      if (event.altKey && !mod && !shift && key.length === 1 && key >= "1" && key <= "9") {
+        if (completionOpen) {
+          const index = Number(key) - 1;
+          if (index < (entry.complete?.items.length ?? 0)) {
+            return run(() => this.acceptCompletion(id, index));
+          }
+        }
+      }
+
+      // 历史补全上拉框打开时，方向键 / Tab / Esc / Enter 优先服务补全
+      if (completionOpen && !mod && !event.altKey) {
+        if (key === "ArrowDown") return run(() => this.moveCompletion(id, 1));
+        if (key === "ArrowUp") return run(() => this.moveCompletion(id, -1));
+        if (key === "Tab" && !shift) return run(() => this.acceptCompletion(id));
+        if (key === "Escape") return run(() => this.hideCompletion(id));
+        if (key === "Enter" && (entry.complete?.index ?? -1) >= 0) {
+          return run(() => this.acceptCompletion(id));
+        }
+        // 左右移动光标后行缓冲与输入不再一一对应，先收起上拉框，按键照常交给终端
+        if (key === "ArrowLeft" || key === "ArrowRight" || key === "Home" || key === "End") {
+          this.hideCompletion(id);
+          return true;
+        }
+      }
 
       // Shift+Del / Shift+Ins：Windows 上这对组合是「剪切 / 粘贴」，
       // 终端里没有剪切，落到「复制」才是用户真正想要的
@@ -1003,6 +1404,7 @@ export class Sessions {
       // 这时只认回车 —— 它是终端里的「重建连接」键；其它按键静默丢弃，
       // 免得用户以为命令还在往下发。
       if (!record || record.status === "closed") {
+        this.hideCompletion(id);
         if (data === "\r" || data === "\n") void this.reconnect(id);
         return;
       }
@@ -1013,22 +1415,32 @@ export class Sessions {
       // 命令同步：Workspace 在这个回调里把整行发给同组的其它会话。
       // 广播走 `writeLine` 直达 pty，不经过它们的 onData，所以不会循环。
       if (lines.length) {
+        this.hideCompletion(id);
         this.markCommand(id);
         this.onCommand?.(id, lines);
-      }
-      if (!lines.length || !getPrefs().captureTerminalHistory) return;
-      for (const line of lines) {
-        void pushHistory({
-          command: line,
-          hostId: record.hostId,
-          hostName: record.hostName,
-          source: "terminal",
-        });
+        if (getPrefs().captureTerminalHistory) {
+          for (const line of lines) {
+            void pushHistory({
+              command: line,
+              hostId: record.hostId,
+              hostName: record.hostName,
+              source: "terminal",
+            });
+          }
+        }
+      } else {
+        // 没提交整行（还在敲）：按当前输入行刷新历史模糊补全上拉框
+        this.refreshCompletion(id, data);
       }
     });
 
     term.onResize(({ cols, rows }) => {
       void api.shellResize(id, cols, rows).catch(() => undefined);
+      if (entry.completeEl) this.positionCompletion(entry);
+    });
+    // 滚轮翻看回滚缓冲区后，光标行在视口里的位置会变，补全框要跟着换方向/换位置
+    term.onScroll(() => {
+      if (entry.completeEl) this.positionCompletion(entry);
     });
 
     return entry;
@@ -1124,6 +1536,7 @@ export class Sessions {
     }
     if (entry && !entry.notified) {
       entry.notified = true;
+      this.hideCompletion(id);
       // 连接断了，正在跑的 rz / sz 不可能再继续，先把进度卡片收掉
       entry.zmodem.abortTransfer();
       const suffix = reason ? `：${reason}` : "";

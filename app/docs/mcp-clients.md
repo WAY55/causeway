@@ -38,7 +38,7 @@ curl -s http://127.0.0.1:39217/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
-返回 21 个工具的 JSON 即正常；返回 `invalid token` 说明令牌不对，`405` 说明用了 GET。
+返回 23 个工具的 JSON 即正常；返回 `invalid token` 说明令牌不对，`405` 说明用了 GET。
 
 ---
 
@@ -609,7 +609,7 @@ mcpServers:
 
 ## 4. 连接方式：HTTP 直连 / stdio / SSE
 
-Causeway 只实现 **Streamable HTTP** 一种传输。stdio 与 SSE 都是**在你本机加一层协议转换**，服务端一行不用改、也不需要改绑地址；客户端最终拿到的仍是同一批 21 个工具。
+Causeway 只实现 **Streamable HTTP** 一种传输。stdio 与 SSE 都是**在你本机加一层协议转换**，服务端一行不用改、也不需要改绑地址；客户端最终拿到的仍是同一批 23 个工具。
 
 ### 4.1 先选路
 

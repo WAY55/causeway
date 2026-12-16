@@ -1,7 +1,7 @@
 /**
  * 历史命令窗格。
  *
- * 命令按执行方分两类展示：客户端（终端 / 命令执行页 / 常用命令）与 MCP 工具（ssh_exec）。
+ * 命令按执行方分两类展示：客户端（终端 / 命令执行页 / 常用命令）与 MCP 工具（ssh_exec / ssh_run_snippet）。
  * 细分来源放在标签的 title 里，避免窄窗格塞不下两段文字。
  *
  * 交互约定：**单击复制整条命令，双击在活动终端里执行**。「填入终端」挪到行尾按钮上，
@@ -35,7 +35,7 @@ const DETAIL_LABEL: Record<string, string> = {
   terminal: "终端输入",
   exec: "命令执行页",
   snippet: "常用命令",
-  mcp: "MCP 工具 ssh_exec",
+  mcp: "MCP 工具",
 };
 /** 行视图一行只放得下短标签，卡片视图用完整说法 */
 const SOURCE_SHORT: Record<string, string> = {

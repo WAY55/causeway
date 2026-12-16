@@ -138,22 +138,22 @@ npx tauri build --target x86_64-pc-windows-gnu --bundles nsis
 > 会话兼容性：服务端返回 `Mcp-Session-Id`，但每个请求都是无状态的。客户端在程序重启后
 > 沿用旧会话号也照常处理，并在响应头换发新会话号让客户端自愈。
 
-## MCP 工具（21 个）
+## MCP 工具（23 个）
 
-- 读取：`ssh_list_hosts`、`ssh_get_host`、`ssh_test_connection`、`ssh_list_sessions`、`ssh_sftp_list`、`ssh_sftp_read`、`ssh_tunnel_list`、`ssh_get_settings`
-- 写入：`ssh_add_host`、`ssh_update_host`、`ssh_delete_host`、`ssh_connect`、`ssh_disconnect`、`ssh_exec`、`ssh_sftp_upload`、`ssh_sftp_download`、`ssh_sftp_write`、`ssh_sftp_mkdir`、`ssh_sftp_delete`、`ssh_tunnel_start`、`ssh_tunnel_stop`
+- 读取：`ssh_list_hosts`、`ssh_get_host`、`ssh_test_connection`、`ssh_list_sessions`、`ssh_sftp_list`、`ssh_sftp_read`、`ssh_tunnel_list`、`ssh_get_settings`、`ssh_list_snippets`
+- 写入：`ssh_add_host`、`ssh_update_host`、`ssh_delete_host`、`ssh_connect`、`ssh_disconnect`、`ssh_exec`、`ssh_run_snippet`、`ssh_sftp_upload`、`ssh_sftp_download`、`ssh_sftp_write`、`ssh_sftp_mkdir`、`ssh_sftp_delete`、`ssh_tunnel_start`、`ssh_tunnel_stop`
 
 写入类工具受审批等级约束，三档含义：
 
 | 等级 | 行为 |
 | --- | --- |
 | `askAll` 所有命令均需审批 | 任何写操作都弹窗，120 秒未处理自动拒绝（默认） |
-| `askBlacklist` 仅黑名单命令需审批 | `ssh_exec` 命中黑名单、删除远端文件/目录、删除主机需审批，其余直接执行 |
+| `askBlacklist` 仅黑名单命令需审批 | `ssh_exec` 命中黑名单、`ssh_run_snippet` 解析后的命令命中黑名单、删除远端文件/目录、删除主机需审批，其余直接执行 |
 | `allowAll` 无需审批 | 全部直接执行 |
 
 粒度是**全局 → 分组 → 主机**，每一级可选「继承上级」或「单独配置」，判定取最近的一级
 （主机 > 分组 > 全局）。黑名单按命令名做词匹配，能穿透 `sudo`、`bash -c`、`$( )` 等写法；
-含空格的条目（如 `rm -rf /`）按子串匹配。SFTP 写入、隧道、连接/断开在 `askBlacklist` 下不弹窗。
+含空格的条目（如 `rm -rf /`）按子串匹配。`ssh_run_snippet` 只替换 `{{参数}}` 占位符，审批按替换后的最终命令判定。SFTP 写入、隧道、连接/断开在 `askBlacklist` 下不弹窗。
 
 ## 安全模型
 

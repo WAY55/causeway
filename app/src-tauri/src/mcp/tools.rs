@@ -34,6 +34,35 @@ fn bool_of(args: &Value, key: &str) -> bool {
     args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
+/// 把 `params` 参数对象（参数名 -> 值）转成字符串映射。
+/// 只接受标量：AI 传数组/对象时明确报错，免得被静默当成空串执行出半截命令。
+fn string_map(
+    args: &Value,
+    key: &str,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(raw) = args.get(key) else {
+        return Ok(out);
+    };
+    if raw.is_null() {
+        return Ok(out);
+    }
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| format!("{key} 必须是对象（参数名 -> 值）"))?;
+    for (name, value) in obj {
+        let text = match value {
+            Value::String(v) => v.clone(),
+            Value::Number(v) => v.to_string(),
+            Value::Bool(v) => v.to_string(),
+            Value::Null => continue,
+            _ => return Err(format!("参数 {name} 的值必须是字符串或数字")),
+        };
+        out.insert(name.clone(), text);
+    }
+    Ok(out)
+}
+
 /// 把「目标已存在」的结构化错误翻成 AI 能照做的一句话。
 ///
 /// AI 客户端没有"点确认"这条路径，如果原样返回 `CW_EXISTS|{...}`，它只会以为
@@ -222,6 +251,11 @@ pub fn tool_defs() -> Value {
           "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } },
         { "name": "ssh_get_settings", "description": "读取当前设置",
           "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } },
+        { "name": "ssh_list_snippets", "description": "列出常用命令（只读）。返回每条命令的 id、名称、分组、命令模板与参数定义（params，含默认值）",
+          "inputSchema": { "type": "object", "properties": {
+              "group": str_p("只返回该分组前缀下的命令，如 运维/服务"),
+              "query": str_p("按名称、命令或分组做不区分大小写的关键字过滤")
+          }, "additionalProperties": false } },
         { "name": "ssh_add_host", "description": "新增主机（写操作）",
           "inputSchema": { "type": "object", "properties": {
               "name": str_p("名称"), "host": str_p("地址"), "username": str_p("用户名"),
@@ -252,6 +286,15 @@ pub fn tool_defs() -> Value {
               "host_id": str_p("主机 id"), "command": str_p("命令"),
               "timeout_ms": { "type": "integer", "description": "超时毫秒，默认 60000" }
           }, "required": ["host_id", "command"] } },
+        { "name": "ssh_run_snippet", "description": "执行常用命令（写操作）。按 snippet_id（或唯一匹配的 snippet_name）取模板，用 params 填充 {{参数}}（未传且有默认值时用默认值）；解析后的命令走与 ssh_exec 相同的审批规则与黑名单匹配",
+          "inputSchema": { "type": "object", "properties": {
+              "host_id": str_p("主机 id"),
+              "snippet_id": str_p("常用命令 id，先用 ssh_list_snippets 获取"),
+              "snippet_name": str_p("常用命令名称；未传 snippet_id 时可用，必须唯一匹配"),
+              "params": { "type": "object", "description": "参数名到值的映射，如 {\"service\":\"nginx\"}；没有默认值的参数必须提供，显式传空串表示留空",
+                  "additionalProperties": { "type": "string" } },
+              "timeout_ms": { "type": "integer", "description": "超时毫秒，默认 60000" }
+          }, "required": ["host_id"] } },
         { "name": "ssh_sftp_upload", "description": "上传本地文件（写操作）。目标已存在时不会覆盖，会返回冲突错误；确认覆盖需带 overwrite=true",
           "inputSchema": { "type": "object", "properties": { "host_id": str_p("主机 id"), "local_path": str_p("本地路径"), "remote_path": str_p("远端路径"),
               "overwrite": { "type": "boolean", "description": "允许覆盖已存在的同名远端文件，默认 false" } }, "required": ["host_id", "local_path", "remote_path"] } },
@@ -334,6 +377,49 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
             // 令牌不交给 AI：它会原样进入模型上下文。需要配客户端时由用户在界面里复制。
             settings.mcp.token = String::new();
             Ok(json!(settings))
+        }
+        "ssh_list_snippets" => {
+            let group = s(args, "group")
+                .replace('／', "/")
+                .trim_matches('/')
+                .to_string();
+            let query = s(args, "query").trim().to_lowercase();
+            let snippets = state.snippets.lock().unwrap().clone();
+            let out: Vec<Value> = snippets
+                .into_iter()
+                .filter(|sn| {
+                    let g = sn.group.trim_matches('/');
+                    if !group.is_empty() && g != group && !g.starts_with(&format!("{group}/")) {
+                        return false;
+                    }
+                    query.is_empty()
+                        || sn.name.to_lowercase().contains(&query)
+                        || sn.command.to_lowercase().contains(&query)
+                        || sn.group.to_lowercase().contains(&query)
+                })
+                .map(|sn| {
+                    let params: Vec<Value> = crate::snippet::parse_params(&sn.command)
+                        .into_iter()
+                        .map(|p| {
+                            json!({
+                                "name": p.name,
+                                "defaultValue": p.default_value,
+                                "required": p.default_value.is_empty(),
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "id": sn.id,
+                        "name": sn.name,
+                        "group": sn.group,
+                        "command": sn.command,
+                        "params": params,
+                        "uses": sn.uses,
+                        "lastUsedAt": sn.last_used_at,
+                    })
+                })
+                .collect();
+            Ok(json!(out))
         }
         "ssh_add_host" => {
             let summary = format!("新增主机 {} ({}@{})", s(args, "name"), s(args, "username"), s(args, "host"));
@@ -521,6 +607,113 @@ pub async fn dispatch(state: &Arc<AppState>, name: &str, args: &Value) -> Result
                 Err(e) => log_warn!("记录 MCP 命令历史失败: {e}"),
             }
             let mut payload = json!(executed?);
+            attach_production_note(state, &host_id, &mut payload);
+            Ok(payload)
+        }
+        "ssh_run_snippet" => {
+            let host_id = s(args, "host_id");
+            if host_id.is_empty() {
+                return Err("缺少 host_id".to_string());
+            }
+            let snippet_id = s(args, "snippet_id").trim().to_string();
+            let snippet_name = s(args, "snippet_name").trim().to_string();
+            if snippet_id.is_empty() && snippet_name.is_empty() {
+                return Err("请提供 snippet_id（或 snippet_name）".to_string());
+            }
+            let snippets = state.snippets.lock().unwrap().clone();
+            let sn = if !snippet_id.is_empty() {
+                snippets
+                    .iter()
+                    .find(|item| item.id == snippet_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("未找到常用命令 {snippet_id}，可先调用 ssh_list_snippets 查看")
+                    })?
+            } else {
+                let matches: Vec<_> = snippets
+                    .iter()
+                    .filter(|item| item.name == snippet_name)
+                    .cloned()
+                    .collect();
+                match matches.len() {
+                    1 => matches.into_iter().next().unwrap(),
+                    0 => {
+                        return Err(format!(
+                            "未找到名称为「{snippet_name}」的常用命令，可先调用 ssh_list_snippets 查看"
+                        ))
+                    }
+                    _ => {
+                        return Err(format!(
+                            "有 {} 条同名常用命令「{snippet_name}」，请改用 snippet_id 指定",
+                            matches.len()
+                        ))
+                    }
+                }
+            };
+            let params = string_map(args, "params")?;
+            let command = crate::snippet::apply_params(&sn.command, &params).map_err(|missing| {
+                format!(
+                    "常用命令「{}」缺少参数：{}。请通过 params 传入（命令模板：{}）",
+                    sn.name,
+                    missing.join("、"),
+                    sn.command
+                )
+            })?;
+            let level = perm_for_host(state, &host_id);
+            gate(
+                state,
+                level,
+                name,
+                &format!("通过常用命令「{}」在 {host_id} 执行：{command}", sn.name),
+                Risk::Command(&command),
+            )
+            .await?;
+            let target = target_for(state, &host_id)?;
+            let timeout = u64_of(args, "timeout_ms", state.settings.lock().unwrap().exec_timeout_ms);
+            let exec_command = command.clone();
+            let executed = blocking(move || {
+                svc::exec(&target, &exec_command, timeout, 1024 * 1024).map_err(|e| e.to_string())
+            })
+            .await;
+            // 与 ssh_exec 一致：失败的执行也记历史，退出码留空（审批被拒走不到这里）
+            let exit_code = executed.as_ref().ok().map(|r| r.exit_code);
+            let host_name = state
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|h| h.id == host_id)
+                .map(|h| h.name.clone())
+                .unwrap_or_default();
+            match crate::commands::record_history(
+                state.as_ref(),
+                &command,
+                &host_id,
+                &host_name,
+                "mcp",
+                exit_code,
+            ) {
+                Ok(snapshot) => crate::commands::broadcast_history(state.as_ref(), &snapshot),
+                Err(e) => log_warn!("记录 MCP 命令历史失败: {e}"),
+            }
+            // 使用次数 +1，与界面里执行常用命令保持一致
+            let snapshot = {
+                let mut list = state.snippets.lock().unwrap();
+                if let Some(item) = list.iter_mut().find(|item| item.id == sn.id) {
+                    item.uses += 1;
+                    item.last_used_at = chrono::Utc::now().timestamp_millis();
+                }
+                list.clone()
+            };
+            if let Err(e) = store::save_snippets(&snapshot) {
+                log_warn!("保存常用命令使用次数失败: {e}");
+            }
+            let mut payload = json!(executed?);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("snippetId".to_string(), json!(sn.id));
+                obj.insert("snippetName".to_string(), json!(sn.name));
+                obj.insert("command".to_string(), json!(command));
+            }
             attach_production_note(state, &host_id, &mut payload);
             Ok(payload)
         }

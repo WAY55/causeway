@@ -13,6 +13,7 @@ mod paths;
 mod perm;
 mod secret;
 mod session;
+mod snippet;
 mod ssh;
 mod state;
 mod store;

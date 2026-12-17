@@ -737,7 +737,7 @@ export class Sessions {
       .join("");
     entry.completeEl.innerHTML = `${rows}
       <div class="hist-complete-foot">
-        <span>↑↓ 选择</span><span>Enter / Tab / Alt+Enter 填入</span><span>Esc 关闭</span>
+        <span>↑↓ 选择</span><span>Enter / Alt+Enter 填入</span><span>Esc 关闭</span>
       </div>`;
     entry.completeEl.querySelector<HTMLElement>(".is-active")?.scrollIntoView({ block: "nearest" });
     this.positionCompletion(entry);
@@ -1272,11 +1272,11 @@ export class Sessions {
         }
       }
 
-      // 历史补全上拉框打开时，方向键 / Tab / Esc / Enter 优先服务补全
+      // 历史补全上拉框打开时，方向键 / Esc / Enter 优先服务补全；
+      // Tab 留给终端自己的 shell 补全，不用来填入历史候选
       if (completionOpen && !mod && !event.altKey) {
         if (key === "ArrowDown") return run(() => this.moveCompletion(id, 1));
         if (key === "ArrowUp") return run(() => this.moveCompletion(id, -1));
-        if (key === "Tab" && !shift) return run(() => this.acceptCompletion(id));
         if (key === "Escape") return run(() => this.hideCompletion(id));
         if (key === "Enter" && (entry.complete?.index ?? -1) >= 0) {
           return run(() => this.acceptCompletion(id));

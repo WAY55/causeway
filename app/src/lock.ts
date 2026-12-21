@@ -12,14 +12,23 @@
 
 import { api, type LockState } from "./api";
 import { emitBus } from "./bus";
+import {
+  hasShortcutOverride,
+  setShortcutBinding,
+  shortcutBinding,
+} from "./prefs";
+import {
+  displayCombo,
+  matchesBinding,
+  normalizeCombo,
+  shortcutDef,
+} from "./shortcuts";
 import { bindSecretToggles, closePopover, errorText, escapeHtml, icon, toast } from "./ui";
 
 /** 能算「人还在」的输入事件；mousemove 也计入，拖动窗口时不至于被锁 */
 const ACTIVITY_EVENTS = ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"] as const;
 /** 闲置检查的节拍：1s 够准，开销可以忽略 */
 const IDLE_TICK_MS = 1000;
-/** 只是修饰键的 keydown 不构成一个完整快捷键 */
-const MODIFIER_KEYS = ["Control", "Alt", "Shift", "Meta", "AltGraph"];
 
 let state: LockState | null = null;
 let overlay: HTMLElement | null = null;
@@ -28,7 +37,6 @@ let cooldownLeft = 0;
 let submitting = false;
 let lastActivity = Date.now();
 let initialized = false;
-let capturing = false;
 
 const unlockHandlers = new Set<() => void>();
 const changeHandlers = new Set<(next: LockState) => void>();
@@ -49,13 +57,9 @@ export function lockEnabled(): boolean {
 
 /** 快捷键展示文本；未启用或未设置时返回 null（菜单里显示成「未设置」） */
 export function lockAccel(): string | null {
-  const text = state?.shortcut?.trim();
-  return state?.enabled && text ? text : null;
-}
-
-/** 正处在「按下组合键」的录制态：全局快捷键必须让路，否则会顺手触发别的动作 */
-export function isCapturingShortcut(): boolean {
-  return capturing;
+  if (!state?.enabled) return null;
+  const text = shortcutBinding("lock.now");
+  return text ? displayCombo(text) : null;
 }
 
 export function onLockChange(handler: (next: LockState) => void): () => void {
@@ -296,129 +300,41 @@ function setCooldown(seconds: number): void {
 
 /* ------------------------------------------------------------------ 快捷键 */
 
-export interface Shortcut {
-  ctrl: boolean;
-  alt: boolean;
-  shift: boolean;
-  meta: boolean;
-  key: string;
-}
-
-/**
- * 解析 `Ctrl+Alt+L` 这类写法。只认字母、数字与 F1–F12：
- * 允许标点当主键会让 `Ctrl+,` 之类的组合在中文输入法下变得不可靠。
- */
-export function parseShortcut(text: string): Shortcut | null {
-  const parts = text
-    .split("+")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  if (parts.length < 2) return null;
-
-  const result: Shortcut = { ctrl: false, alt: false, shift: false, meta: false, key: "" };
-  for (const part of parts.slice(0, -1)) {
-    switch (part.toLowerCase()) {
-      case "ctrl":
-      case "control":
-        result.ctrl = true;
-        break;
-      case "alt":
-      case "option":
-        result.alt = true;
-        break;
-      case "shift":
-        result.shift = true;
-        break;
-      case "meta":
-      case "cmd":
-      case "win":
-      case "super":
-        result.meta = true;
-        break;
-      default:
-        return null;
-    }
-  }
-  const key = parts[parts.length - 1].toLowerCase();
-  if (!isShortcutKey(key)) return null;
-  result.key = key;
-  return result;
-}
-
-function isShortcutKey(key: string): boolean {
-  return /^[a-z0-9]$/.test(key) || /^f([1-9]|1[0-2])$/.test(key);
-}
-
-/** 键盘事件 → 用于比较的键名（字母统一小写，F 键统一小写） */
-function keyOf(event: KeyboardEvent): string {
-  return event.key.toLowerCase();
-}
-
-/** 按当前配置判断这次按键是不是「立即加锁」 */
+/** 按当前配置判断这次按键是不是「立即加锁」（绑定存在 ui.json.shortcuts） */
 export function matchesLockShortcut(event: KeyboardEvent): boolean {
   if (!state?.enabled || state.locked) return false;
-  const text = state.shortcut.trim();
+  const text = shortcutBinding("lock.now");
   if (!text) return false;
-  const parsed = parseShortcut(text);
-  if (!parsed) return false;
-  return (
-    keyOf(event) === parsed.key &&
-    event.ctrlKey === parsed.ctrl &&
-    event.altKey === parsed.alt &&
-    event.shiftKey === parsed.shift &&
-    event.metaKey === parsed.meta
-  );
-}
-
-/** 键盘事件 → 配置字符串；不构成合法组合时返回 null（只按 Shift+字母 等于正常打字） */
-export function formatShortcut(event: KeyboardEvent): string | null {
-  const key = keyOf(event);
-  if (!isShortcutKey(key)) return null;
-  const mods: string[] = [];
-  if (event.ctrlKey) mods.push("Ctrl");
-  if (event.altKey) mods.push("Alt");
-  if (event.shiftKey) mods.push("Shift");
-  if (event.metaKey) mods.push("Meta");
-  // 必须有一个非 Shift 的修饰键，否则会和正常输入抢键
-  if (!mods.some((mod) => mod !== "Shift")) return null;
-  return [...mods, key.toUpperCase()].join("+");
+  return matchesBinding(event, text);
 }
 
 /**
- * 录制快捷键：返回 Promise，`Esc` 或点别处取消（resolve null）。
- *
- * 录制期间把 `capturing` 置位，外壳的全局快捷键处理器据此整段让路——
- * 否则用户按 `Ctrl+Shift+T` 想绑成加锁键，会先把新标签打开。
+ * 设置立即加锁快捷键。
+ * 运行时匹配以 ui.json 的 `shortcuts.lock.now` 为准；顺手把旧配置字段也同步一份，
+ * 兼容仍在读 `config.json` 的老版本 / 外部工具。写入失败不影响本次生效。
  */
-export function captureShortcut(): Promise<string | null> {
-  if (capturing) return Promise.resolve(null);
-  capturing = true;
+export async function setLockShortcut(combo: string): Promise<void> {
+  setShortcutBinding("lock.now", combo);
+  try {
+    applyLockState(await api.lockSetShortcut(combo));
+  } catch {
+    /* 配置同步失败不回滚本地绑定 */
+  }
+}
 
-  return new Promise((resolve) => {
-    const done = (value: string | null) => {
-      capturing = false;
-      document.removeEventListener("keydown", onKey, true);
-      document.removeEventListener("pointerdown", onDown, true);
-      resolve(value);
-    };
-    const onKey = (event: KeyboardEvent) => {
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.key === "Escape") {
-        done(null);
-        return;
-      }
-      if (MODIFIER_KEYS.includes(event.key)) return; // 还在等主键
-      const combo = formatShortcut(event);
-      if (!combo) return; // 不合法的组合：不结束录制，让用户换一个
-      done(combo);
-    };
-    const onDown = (event: PointerEvent) => {
-      // 点录制按钮本身不算「点别处」，否则按下鼠标就取消了
-      if (event.target instanceof Element && event.target.closest("[data-shortcut-capture]")) return;
-      done(null);
-    };
-    document.addEventListener("keydown", onKey, true);
-    document.addEventListener("pointerdown", onDown, true);
-  });
+/**
+ * 升级迁移：老版本把加锁快捷键存在 `config.json` 的 `lock.shortcut`。
+ * 首次加载时若 ui.json 还没有覆盖项，就把旧值搬进统一快捷键表；旧值等于默认值则无需写。
+ */
+export function migrateLockShortcut(): void {
+  if (!state || hasShortcutOverride("lock.now")) return;
+  const legacy = state.shortcut.trim();
+  if (!legacy) {
+    setShortcutBinding("lock.now", "");
+    return;
+  }
+  const normalized = normalizeCombo(legacy);
+  if (!normalized) return;
+  if (normalized === shortcutDef("lock.now").defaultCombo) return;
+  setShortcutBinding("lock.now", normalized);
 }

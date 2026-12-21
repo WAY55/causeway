@@ -18,27 +18,30 @@
 
 | 条目 | 行为 | 备注 |
 | --- | --- | --- |
-| 复制 | 选区写入系统剪贴板 | 无选区置灰；成功后提示「选中内容已复制」；快捷键 `Shift+Del` |
-| 复制命令 | 复制**还没提交**的那一行 | 取 `LineTracker` 的行缓冲，天然不含提示符；没有缓冲时退化成「掐掉整行的提示符」，只认 `$ # % > ❯` 结尾 |
-| 粘贴 | 读系统剪贴板 → `term.paste()` | 多行仍走一次确认（与 Ctrl+V 同一路径）；快捷键 `Shift+Ins` |
-| 粘贴选中的文本 | 把当前选区当输入再写回终端 | 等价于 X11 的「中键粘贴」；快捷键 `Ctrl+Shift+X` |
+| 复制 | 选区写入系统剪贴板 | 无选区置灰；成功后提示「选中内容已复制」；快捷键 `Shift+Del`；不取消选区 |
+| 复制命令 | 复制**还没提交**的那一行 | 取 `LineTracker` 的行缓冲，天然不含提示符；没有缓冲时退化成「掐掉整行的提示符」，只认 `$ # % > ❯` 结尾。按过 Tab 补全后以终端屏幕上的输入行为准（`needsSync` / `sync`） |
+| 粘贴 | 读系统剪贴板 → 按 xterm 规则写入输入 | 多行仍走一次确认（与 Ctrl+V 同一路径）；快捷键 `Shift+Ins`；不取消选区 |
+| 粘贴选中的文本 | 把当前选区当输入再写回终端 | 等价于 X11 的「中键粘贴」；快捷键 `Ctrl+Shift+X`；不取消选区 |
 | 全选 | `term.selectAll()` | 与剪贴板同组，选完就能接着「复制」；快捷键 `Ctrl+Shift+A` |
-| 查找 | 打开底部查找条（Ctrl+F 同一条路径） | 焦点在终端内时 Ctrl+F 归 readline，菜单是主要入口 |
+| 查找 | 打开底部查找条（默认 `Ctrl+Shift+F` 同一条路径） | 终端内纯 `Ctrl+字母` 归远端，菜单是主要入口；快捷键可自定义 |
 | 转到上一个 / 下一个命令 | 视口滚到命令所在行，并选中该行 | 位置来自「敲回车那一刻」埋的 marker，见 3.1；快捷键 `Ctrl+Shift+← / →` |
 | 标记颜色 ▸ | 二级菜单选 6 档颜色之一，把选中文本加成高亮规则 | 只支持单行；重复标记同一段文本只换颜色 |
 | 高亮文本… | 打开高亮管理窗口 | 查看 / 新增 / 删除 / 清空，见 3.4 |
 | 清空高亮 | 删掉**全部**高亮规则，所有终端一起恢复 | 右侧带当前规则数；无规则置灰；先 `confirmDialog` 再说，不可撤销 |
-| 清屏 | 光标行顶到第一行，一行文本都不删 | 见 3.2；快捷键 `Ctrl+L`（备用缓冲区里让给程序） |
+| 清屏 | 光标行顶到第一行，一行文本都不删 | 见 3.2；快捷键 `Ctrl+Shift+L`（备用缓冲区里让给程序） |
 | 全部清除 | `term.clear()`：连回滚一起清空 | 与「清屏」严格区分 |
 
-**快捷键与菜单是同一套动作**，不是两套实现：按键只是 `runAction` 的另一个入口
-（`sessions.ts::attachCustomKeyEventHandler`），菜单右侧的 `Shift+Del` / `Ctrl+Shift+←`
-提示就是那张表。只在终端聚焦时生效，写在 xterm 的自定义键处理器里而不是外壳的
-全局捕获里 —— 外壳那层要管「标签 / 窗格 / 字号」，不该知道终端内部在干什么。
+**快捷键与菜单是同一套动作**，不是两套实现：按键只是动作的另一个入口
+（`sessions.ts::attachCustomKeyEventHandler` 通过 `matchShortcut(event, "terminal", shortcutBinding)` 查统一快捷键表），
+菜单右侧的 `Shift+Del` / `Ctrl+Shift+←` 提示也实时读取 `shortcutBinding()`，改绑后两处同步变化。
+终端聚焦时纯 `Ctrl+字母`（如 readline 的 `Ctrl+F` / `Ctrl+K` / `Ctrl+L`）由 `isTerminalPassthrough()`
+直接交给远端，不参与应用快捷键匹配；终端动作录制时也拒绝绑定这类组合。
+终端动作只在终端聚焦时生效，写在 xterm 的自定义键处理器里而不是外壳的全局捕获里 ——
+外壳那层要管「标签 / 窗格 / 字号」，不该知道终端内部在干什么。
 
 处理器返回 `false` 时既拦住 xterm（不写进 pty），也显式 `preventDefault`：
 WebView 自己把 `Ctrl+Shift+A` 认成「搜索标签页」、把 `Shift+Del` 认成剪切，
-不挡住的话终端还没反应过来，浏览器的默认动作就先做了。`Ctrl+L` 是唯一按上下文
+不挡住的话终端还没反应过来，浏览器的默认动作就先做了。`Ctrl+Shift+L` 是唯一按上下文
 让路的：备用缓冲区（vim / less）里不接管，那边既没有提示符行可顶，程序自己也要用它重绘。
 
 分隔线把「剪贴板」「定位」「高亮」「清屏」四组分开，顺序按使用频率排。
@@ -111,6 +114,25 @@ xterm 的 `clear()` 会把整个缓冲区（含回滚）丢掉、让当前行成
 位置要留在用户原来在看的地方，所以调用后立刻 `clearActiveDecoration()`、清选区、
 把视口恢复回原来的顶行。计数显示成「全部 N 处」，后续按上一个 / 下一个再交回 addon 的
 `index/total` 显示。
+
+### 3.6 复制 / 粘贴不取消已选中的内容
+
+复制选区（快捷键 `Shift+Del` / 右键菜单「复制」）、粘贴、粘贴选中的文本，无论从右键菜单点还是
+快捷键触发，操作完成后原有选区都保留（鼠标左键单击仍按 xterm 默认行为清除选区）。
+多行粘贴的确认弹窗会用等宽预览框展示待粘贴原文，焦点收在弹窗内，回车即确认主操作、`Esc` 取消。
+
+关键坑：xterm 的 `term.paste()` 会触发 `onUserInput`，`SelectionService` 收到后立刻
+`clearSelection()`；DOM 的 `paste` 事件处理器（`handlePasteEvent`，Ctrl+V 走这条）
+同样走 `triggerDataEvent(text, true)`。所以 `pasteInto` 不再调 `term.paste()`：
+`pasteText()` 按 xterm 相同规则处理换行（`\r?\n` → `\r`）与 bracketed paste
+（`\x1b[200~…\x1b[201~`，读 `term.modes.bracketedPasteMode`），再从与 `onData`
+共用的 `handleTermData()` 送出；这样既不触发选区清理，下游的 `LineTracker`、
+历史记录、命令 marker 行为保持不变。`guardPaste` 在捕获阶段拦下所有 paste 事件
+（不再只拦多行），统一走 `pasteInto()`。
+
+剪贴板读写是异步的，另用 `selectionSnapshot()` / `restoreSelectionSnapshot()`
+在 `copySelection` 与 `pasteFromClipboard` 的 `await` 前后兜底：只有选区真的丢了
+才按 `getSelectionPosition()` 的位置重新 `term.select()`，选区还在就不动。
 
 ## 4. 持久化与边界
 

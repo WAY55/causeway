@@ -177,7 +177,7 @@
 ### 3.4 组合与切换的入口
 
 1. **顶栏「查看」菜单**：窗格显隐（勾选态）、4 套布局预设、显示全部 / 收起全部、
-   配色主题，都在一个菜单里；`Ctrl+Shift+B / J / K` 与菜单项是同一套动作。
+   配色主题，都在一个菜单里；默认 `Ctrl+Shift+B / J / K / M` 与菜单项是同一套动作（可在快捷键管理里改绑）。
    早先的左侧图标栏（46px 常驻列）已移除——它只能表达「显示/隐藏」，
    却占了整列宽度，而且和「窗格头的停靠菜单」职责重叠。
 2. **窗格头的停靠按钮**：弹出四个**直接可点**的选项（左 / 右 / 底部标签 / 浮动），
@@ -186,7 +186,7 @@
 4. **底部标签**：点标签直接切内容，`×` / 中键隐藏该窗格。
 5. **拖拽分隔条**：停靠区与舞台之间那根改宽高，双击复位默认值；
    同一侧栏内两个展开窗格之间还有一根，改了会记住各自高度。
-6. **快捷键**：`Ctrl+Shift+B` 主机、`Ctrl+Shift+J` 历史、`Ctrl+Shift+K` 常用、`Ctrl+Shift+F` 文件管理。
+6. **快捷键**：默认 `Ctrl+Shift+B` 主机、`Ctrl+Shift+J` 历史、`Ctrl+Shift+K` 常用、`Ctrl+Shift+M` 文件管理；均可在「工具 → 键盘快捷键」里改绑。
 
 ### 3.4.1 菜单栏
 
@@ -194,9 +194,9 @@
 
 | 菜单 | 内容 |
 | --- | --- |
-| **会话** | 新建会话 `Ctrl+Shift+T`、新建主机、重新连接（仅断开的会话可用）、关闭当前 / 其它 / 全部标签 |
-| **查看** | 主机窗格 `Ctrl+Shift+B`、历史命令 `Ctrl+Shift+J`、常用命令 `Ctrl+Shift+K`、文件管理 `Ctrl+Shift+F`（均带勾选态）、4 套布局预设、显示全部 / 收起全部窗格、配色主题（跟随系统 + 4 套） |
-| **工具** | 设置、键盘快捷键一览 |
+| **会话** | 命令面板、新建会话（默认 `Ctrl+Shift+T`）、新建主机、左右/上下分屏、重新连接（仅断开的会话可用）、关闭当前 / 其它 / 全部标签 |
+| **查看** | 主机窗格 `Ctrl+Shift+B`、历史命令 `Ctrl+Shift+J`、常用命令 `Ctrl+Shift+K`、文件管理 `Ctrl+Shift+M`（均带勾选态）、4 套布局预设、显示全部 / 收起全部窗格、配色主题（跟随系统 + 4 套）、字号缩放与终端内查找 |
+| **工具** | 立即加锁、设置、导入/导出主机、键盘快捷键管理（可自定义全部动作） |
 | **帮助** | 关于 Causeway |
 
 行为约定：
@@ -484,14 +484,15 @@ connect()
 
 这四项是 P0 需求里「每天都会用」的部分，都做成**没有新窗口、没有新导航**的浮层或偏好：
 
-**命令面板（`Ctrl+K`，`views/palette.ts`）**
+**命令面板（默认 `Ctrl+K`，`views/palette.ts`）**
 
 - 分组顺序固定：标签 → 主机 → 历史命令 → 常用命令，正好是「现在 / 去哪 / 做什么」的决策顺序；
 - 输入即过滤，多词是「与」关系（`prod db` 同时命中才算），命中的片段用 `<mark>` 标出；
 - 执行语义按误操作成本分级：主机新建会话、标签直接切、历史/常用命令**只填入终端不回车**；
-- 面板本身是 `document` 级的 keydown 捕获，开着时外壳的全局快捷键直接让路。
+- 面板本身是 `document` 级的 keydown 捕获，开着时外壳的全局快捷键直接让路；
+- 默认 `Ctrl+K` 是纯 `Ctrl+字母`，终端聚焦时会让给远端 readline，请从顶栏菜单或非终端焦点打开。
 
-**终端内查找（`Ctrl+F` / 右键「查找」）**
+**终端内查找（默认 `Ctrl+Shift+F` / 右键「查找」）**
 
 - 基于 `@xterm/addon-search`，高亮全部命中，条上显示 `3/12`；`Enter` 下一个、`Shift+Enter` 上一个；
 - 查找条贴在**窗口底部**（`.find-bar`），打开时 `.stage-main.is-finding` 把 `.term-pool`
@@ -512,9 +513,11 @@ connect()
 
 **多行粘贴确认**
 
-- 在终端容器的**捕获阶段**拦 `paste`：内容 > 1 行时先弹确认（「取消 / 粘贴 / 本次会话不再提示」）；
-- 确认后仍走 `term.paste()`，bracketed paste 等终端能力保持原样；
-- 只拦粘贴，正常键入与单行粘贴不受影响；「本次会话不再提示」只活在内存里，重开窗口恢复提醒。
+- 在终端容器的**捕获阶段**拦 `paste`（所有粘贴统一走 `pasteInto`）：内容 > 1 行时先弹确认
+  （「取消 / 粘贴 / 本次会话不再提示」）；弹窗用等宽预览框展示待粘贴原文，回车确认、`Esc` 取消；
+- 确认后由 `pasteText()` 按 xterm 规则处理换行与 bracketed paste 再送输入出口，不调 `term.paste()`，
+  因此粘贴 / 粘贴选中文本 / 复制都不会取消当前选区；
+- 正常键入不受影响（单行粘贴也走同一入口）；「本次会话不再提示」只活在内存里，重开窗口恢复提醒。
 
 ### 5.5.1 终端右键菜单（复制 / 粘贴 / 查找 / 高亮 / 清屏 / 跳命令）
 
@@ -723,46 +726,58 @@ MCP 的 `ssh_connect` / `ssh_disconnect` 复用同一张会话表：
 
 ## 7. 快捷键
 
-| 快捷键 | 动作 |
-| --- | --- |
-| `Ctrl/Cmd + K` | 命令面板（标签 / 主机 / 历史 / 常用命令） |
-| `Ctrl/Cmd + F` | 终端内查找（`Enter` 下一个、`Shift+Enter` 上一个） |
-| `Ctrl/Cmd + =` / `-` / `0` | 终端字号 放大 / 缩小 / 复位 13px |
-| `Ctrl/Cmd + Shift + T` | 打开主机选择器，新建会话 |
-| `Ctrl/Cmd + Shift + W` | 关闭当前分屏（未分屏时关闭当前标签） |
-| `Ctrl/Cmd + Shift + D` / `+ E` | 左右 / 上下分屏 |
-| `Ctrl/Cmd + Tab` / `+ Shift` | 下一个 / 上一个标签 |
-| `Ctrl/Cmd + Shift + B` | 显示/隐藏主机窗格 |
-| `Ctrl/Cmd + Shift + J` | 显示/隐藏历史命令窗格 |
-| `Ctrl/Cmd + Shift + K` | 显示/隐藏常用命令窗格 |
-| `Ctrl + Alt + L`（可自定义） | 立即加锁 |
-| `Ctrl/Cmd + Enter` | 命令执行页执行 |
-| `Esc` | 关闭菜单/弹窗、关闭查找条、清空搜索框 |
+单一数据源是 `src/shortcuts.ts` 的 `SHORTCUT_DEFS`：每个动作有 id、分组、默认组合、作用域，
+其中 `terminalFriendly` 标记「终端聚焦时也必须可用」的动作。用户改绑的值以覆盖表形式存进
+`ui.json.shortcuts`（动作 id → 组合键；空串 = 禁用该动作，缺省即默认），由 `prefs.ts` 的
+`shortcutBinding(id)` 统一查询。**「工具 → 键盘快捷键」**（`views/shortcuts.ts`）列出完整
+动作表，点击右侧组合键即可录制新值，立即生效并写盘；顶栏菜单、终端右键菜单右侧的提示
+读的是同一份当前绑定，改绑后同步变化。
 
-**终端自己的那一组**（在 `sessions.ts` 的 `attachCustomKeyEventHandler` 里，只在终端聚焦时生效，
-与右键菜单一一对应，菜单右侧写着同一份提示）：
+作用域：`global` 在 `main.ts` 的窗口捕获阶段分发；`terminal` 在 `sessions.ts` 的
+`attachCustomKeyEventHandler` 里分发；`context` 在对应视图（执行命令页）里匹配。
 
-| 快捷键 | 动作 |
-| --- | --- |
-| `Shift + Del` | 复制选区（Windows 上这个组合是「剪切」，终端没有剪切） |
-| `Shift + Ins` | 粘贴 |
-| `Ctrl + Shift + X` | 把选区当输入再写回终端（等价中键粘贴） |
-| `Ctrl + Shift + A` | 全选 |
-| `Ctrl + L` | 清屏（仅普通缓冲区；vim / less 里让给程序自己重绘） |
-| `Ctrl + Shift + ← / →` | 转到上 / 下一个命令 |
+| 默认快捷键 | 动作 | 作用域 |
+| --- | --- | --- |
+| `Ctrl/Cmd + K` | 命令面板（标签 / 主机 / 历史 / 常用命令） | global |
+| `Ctrl/Cmd + Shift + T` | 打开主机选择器，新建会话 | global |
+| `Ctrl/Cmd + Tab` / `+ Shift + Tab` | 下一个 / 上一个标签 | global |
+| `Ctrl/Cmd + Shift + W` | 关闭当前分屏（未分屏时关闭当前标签） | global |
+| `Ctrl/Cmd + Shift + D` / `+ Shift + E` | 左右 / 上下分屏 | global |
+| `Ctrl/Cmd + Shift + B` | 显示/隐藏主机窗格 | global |
+| `Ctrl/Cmd + Shift + J` | 显示/隐藏历史命令窗格 | global |
+| `Ctrl/Cmd + Shift + K` | 显示/隐藏常用命令窗格 | global |
+| `Ctrl/Cmd + Shift + M` | 显示/隐藏文件管理窗格 | global |
+| `Ctrl/Cmd + =` / `-` / `0` | 终端字号 放大 / 缩小 / 复位 13px | global |
+| `Ctrl/Cmd + Shift + F` | 终端内查找（`Enter` 下一个、`Shift+Enter` 上一个） | global |
+| `Ctrl + Alt + L` | 立即加锁（软件锁启用时） | global |
+| `Shift + Delete` | 复制选区（Windows 上这个组合是「剪切」，终端没有剪切） | terminal |
+| `Shift + Insert` | 粘贴 | terminal |
+| `Ctrl/Cmd + Shift + X` | 把选区当输入再写回终端（等价中键粘贴） | terminal |
+| `Ctrl/Cmd + Shift + A` | 全选 | terminal |
+| `Ctrl/Cmd + Shift + L` | 清屏（仅普通缓冲区；vim / less 里让给程序自己重绘） | terminal |
+| `Ctrl/Cmd + Shift + ← / →` | 转到上 / 下一个命令 | terminal |
+| `Alt + Enter` / `Alt + →` | 填入历史补全当前项（没展开时按当前输入现算） | terminal |
+| `Ctrl/Cmd + Enter` | 执行命令页执行 | context |
 
-这些按键返回 `false` 时不只拦住 xterm（不写进 pty），还会 `preventDefault` ——
-否则 `Ctrl+Shift+A` 会被 WebView 当成「搜索标签页」，`Shift+Del` 会落到浏览器的剪切上。
-`Ctrl+L` 是唯一按上下文让路的：全屏程序（备用缓冲区）里既不接管也不清屏，原样交给远端。
+**终端输入优先**：终端聚焦时，纯物理 `Ctrl+字母`（无 Shift / Alt，如 `Ctrl+C/D/L/R/W/A/E/K/F`）
+是 shell / readline / 全屏程序自己的输入，`isTerminalPassthrough()` 直接放行给远端（macOS 的 `Cmd+字母` 不算远端输入，仍触发应用快捷键）；
+应用快捷键不抢占这类组合。需要终端内可用的动作（所有 `terminalFriendly` 动作及终端动作）
+在录制时会被 `validateShortcutChange()` 拒绝绑定纯 `Ctrl+字母`，并提示改用带 `Shift` 或 `Alt` 的组合。
+`Ctrl+K` 命令面板因此只在终端外生效（顶栏菜单里仍留有入口）；`Ctrl+F` 不再被占用，
+查找改为 `Ctrl+Shift+F`。所有组合都走 `matchShortcut()` 匹配，命中后 `preventDefault()`，
+否则 `Ctrl+Shift+A` 会被 WebView 当成「搜索标签页」、`Shift+Del` 会落到浏览器剪切上。
 
-快捷键在捕获阶段处理并 `preventDefault`，避免被 xterm 当作终端输入吞掉。
-`Ctrl+K` / `Ctrl+F` 因此会盖掉 readline 的同名绑定——这是「找东西」优先于「编辑当前行」的有意取舍，
-菜单项与快捷键说明表里都写明了，用户能预期。
+**不可改绑的固定按键**（`FIXED_SHORTCUTS`）：`Esc` 关闭菜单/弹层/查找条、取消录制；
+`Enter` / `Shift+Enter` 在查找条跳转与输入确认；`↑ / ↓` 在列表与补全里移动选中项；
+`Alt+1…9` 在历史补全展开时直接填入第 N 项；`Ctrl+S` 在设置页 / 文件编辑器保存；
+`Backspace` 在黑名单输入框为空时删除最后一条。`F5` 在任何情况下都被吃掉，防止 WebView 刷新丢会话。
 
-加锁快捷键是唯一可配置的一项，所以它排在上面那些固定组合**之前**匹配，
-并且显式要求「至少一个非 Shift 的修饰键」——否则 `Shift+L` 这种正常打字就会被当成快捷键。
-录制时 `lock.ts::captureShortcut()` 会把外壳的全局处理器整段让路（`isCapturingShortcut()`），
-不然用户想把 `Ctrl+Shift+T` 绑成加锁键，会先把新标签打开。
+录制由 `captureShortcut()` 完成：录制期间设置 `capturing`，外壳全局处理器经
+`isCapturingShortcut()` 整段让路（否则想把 `Ctrl+Shift+T` 改绑别的动作时会先触发原动作）；
+`Esc`、点击别处或窗口失焦都会取消，非法组合与冲突在 `validateShortcutChange()` 里拦截，
+录制不结束、可继续换组合。加锁快捷键也并入同一张表（`lock.now`），`migrateLockShortcut()`
+在升级时把 `config.json` 里旧字段搬进 `ui.json.shortcuts`，`setLockShortcut()`
+写入时顺带同步旧字段供旧版本兼容。
 
 ---
 

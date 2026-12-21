@@ -1,5 +1,5 @@
 /**
- * 命令面板（Ctrl+K）。
+ * 命令面板（默认 Ctrl+K，可自定义）。
  *
  * 一个输入框同时搜四类目标，分组顺序固定：标签 → 主机 → 历史命令 → 常用命令。
  * 顺序是有意为之的：越靠上越接近「我现在正在做的事」，主机是「我要去哪」，
@@ -12,6 +12,8 @@
  */
 
 import type { AppContext } from "../context";
+import { shortcutBinding } from "../prefs";
+import { matchesBinding } from "../shortcuts";
 import { relativeTime, escapeHtml, icon } from "../ui";
 import { getHistory } from "../stores/history";
 import { getSnippets, touchSnippet } from "../stores/snippets";
@@ -198,7 +200,8 @@ export function openPalette(ctx: AppContext): void {
       runActive();
       return;
     }
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    // 再按一次当前命令面板快捷键就收起（改键后旧组合不再生效）
+    if (matchesBinding(event, shortcutBinding("palette.open"))) {
       event.preventDefault();
       close();
     }

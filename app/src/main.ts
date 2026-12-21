@@ -29,12 +29,12 @@ import { bindDropHint } from "./drag-hint";
 import { Layout } from "./layout";
 import {
   initLock,
-  isCapturingShortcut,
   isLocked,
   lockAccel,
   lockEnabled,
   lockNow,
   matchesLockShortcut,
+  migrateLockShortcut,
   onLockChange,
   onUnlocked,
 } from "./lock";
@@ -52,6 +52,7 @@ import {
   matchedPreset,
   onPrefsChange,
   setTermFontSize,
+  shortcutBinding,
   TERM_FONT_DEFAULT,
   TERM_FONT_MAX,
   TERM_FONT_MIN,
@@ -61,6 +62,13 @@ import {
   applyPreset,
 } from "./prefs";
 import { Sessions } from "./sessions";
+import {
+  displayCombo,
+  isCapturingShortcut,
+  isTerminalPassthrough,
+  matchShortcut,
+  type ShortcutId,
+} from "./shortcuts";
 import { loadHistory, applyHistory } from "./stores/history";
 import { loadSnippets } from "./stores/snippets";
 import { applyTheme, themeMeta, THEMES, watchSystemTheme, type ThemeChoice } from "./theme";
@@ -81,6 +89,7 @@ import { openHostEditor } from "./views/host-editor";
 import { openHostExport } from "./views/host-export";
 import { openHostImport } from "./views/host-import";
 import { isPaletteOpen, openPalette } from "./views/palette";
+import { openShortcutManager } from "./views/shortcuts";
 import { Workspace } from "./workspace";
 
 const app = document.getElementById("app")!;
@@ -473,7 +482,7 @@ function sessionEntries(): MenuEntry[] {
       kind: "item",
       label: "命令面板…",
       icon: "search",
-      accel: "Ctrl+K",
+      accel: menuAccel("palette.open"),
       run: () => openPalette(ctx),
     },
     { kind: "sep" },
@@ -481,7 +490,7 @@ function sessionEntries(): MenuEntry[] {
       kind: "item",
       label: "新建会话",
       icon: "plus",
-      accel: "Ctrl+Shift+T",
+      accel: menuAccel("session.new"),
       run: () => openHostPicker(newSessionButton),
     },
     { kind: "item", label: "新建主机…", icon: "host", run: () => void editHost(null) },
@@ -490,7 +499,7 @@ function sessionEntries(): MenuEntry[] {
       kind: "item",
       label: "左右分屏",
       icon: "dockRight",
-      accel: "Ctrl+Shift+D",
+      accel: menuAccel("split.row"),
       disabled: !canSplit,
       run: () => workspace.splitActive("row"),
     },
@@ -498,7 +507,7 @@ function sessionEntries(): MenuEntry[] {
       kind: "item",
       label: "上下分屏",
       icon: "dockBottom",
-      accel: "Ctrl+Shift+E",
+      accel: menuAccel("split.column"),
       disabled: !canSplit,
       run: () => workspace.splitActive("column"),
     },
@@ -521,7 +530,7 @@ function sessionEntries(): MenuEntry[] {
       kind: "item",
       label: "关闭当前标签",
       icon: "close",
-      accel: "Ctrl+Shift+W",
+      accel: menuAccel("tab.close"),
       disabled: !active,
       run: () => void workspace.closeActive(),
     },
@@ -547,7 +556,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: "主机窗格",
       icon: "host",
-      accel: "Ctrl+Shift+B",
+      accel: menuAccel("pane.hosts"),
       checked: prefs.panes.hosts.visible,
       run: () => togglePane("hosts"),
     },
@@ -555,7 +564,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: "历史命令",
       icon: "history",
-      accel: "Ctrl+Shift+J",
+      accel: menuAccel("pane.history"),
       checked: prefs.panes.history.visible,
       run: () => togglePane("history"),
     },
@@ -563,7 +572,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: "常用命令",
       icon: "snippets",
-      accel: "Ctrl+Shift+K",
+      accel: menuAccel("pane.snippets"),
       checked: prefs.panes.snippets.visible,
       run: () => togglePane("snippets"),
     },
@@ -571,7 +580,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: "文件管理",
       icon: "folder",
-      accel: "Ctrl+Shift+F",
+      accel: menuAccel("pane.files"),
       checked: prefs.panes.files.visible,
       run: () => togglePane("files"),
     },
@@ -602,7 +611,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: "放大字号",
       icon: "plus",
-      accel: "Ctrl+=",
+      accel: menuAccel("font.zoomIn"),
       disabled: prefs.termFontSize >= TERM_FONT_MAX,
       run: () => zoomTerm(1),
     },
@@ -610,7 +619,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: "缩小字号",
       icon: "minus",
-      accel: "Ctrl+-",
+      accel: menuAccel("font.zoomOut"),
       disabled: prefs.termFontSize <= TERM_FONT_MIN,
       run: () => zoomTerm(-1),
     },
@@ -618,7 +627,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: `复位为 ${TERM_FONT_DEFAULT}px`,
       icon: "refresh",
-      accel: "Ctrl+0",
+      accel: menuAccel("font.reset"),
       disabled: prefs.termFontSize === TERM_FONT_DEFAULT,
       run: () => resetTermFont(),
     },
@@ -627,7 +636,7 @@ function viewEntries(): MenuEntry[] {
       kind: "item",
       label: "在终端中查找…",
       icon: "search",
-      accel: "Ctrl+F",
+      accel: menuAccel("terminal.find"),
       disabled: !workspace.activeSessionId(),
       run: () => workspace.openFind(),
     },
@@ -666,7 +675,7 @@ function toolsEntries(): MenuEntry[] {
       disabled: hosts.length === 0,
       run: () => void openHostExport({ hosts, book: getGroupBook() }),
     },
-    { kind: "item", label: "键盘快捷键", run: () => showShortcuts() },
+    { kind: "item", label: "键盘快捷键", run: () => openShortcutManager() },
     { kind: "sep" },
     { kind: "note", text: "窗格排版、主题与历史记录保存在本机；口令只进系统密钥环" },
   ];
@@ -764,39 +773,10 @@ document.querySelectorAll<HTMLButtonElement>(".menu-trigger").forEach((trigger) 
 
 /* ------------------------------------------------------------------ 说明弹窗 */
 
-function showShortcuts(): void {
-  const accel = lockAccel();
-  // 快捷键可自定义，这里显示当前配置而不是写死 Ctrl+Alt+L
-  const lockHint = accel
-    ? accel
-        .split("+")
-        .map((part) => `<kbd>${escapeHtml(part)}</kbd>`)
-        .join("")
-    : lockEnabled()
-      ? "未设置"
-      : "未启用";
-  void dialog({
-    title: "键盘快捷键",
-    body: `
-      <div class="shortcut-grid">
-        <span>命令面板</span><b><kbd>Ctrl</kbd><kbd>K</kbd></b>
-        <span>终端内查找</span><b><kbd>Ctrl</kbd><kbd>F</kbd></b>
-        <span>字号 放大 / 缩小 / 复位</span><b><kbd>Ctrl</kbd><kbd>=</kbd> <kbd>Ctrl</kbd><kbd>-</kbd> <kbd>Ctrl</kbd><kbd>0</kbd></b>
-        <span>新建会话</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>T</kbd></b>
-        <span>左右 / 上下分屏</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>D</kbd> / <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>E</kbd></b>
-        <span>关闭当前标签 / 分屏</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>W</kbd></b>
-        <span>下一个 / 上一个标签</span><b><kbd>Ctrl</kbd><kbd>Tab</kbd> / <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>Tab</kbd></b>
-        <span>主机窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>B</kbd></b>
-        <span>立即加锁</span><b>${lockHint}</b>
-        <span>历史命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>J</kbd></b>
-        <span>常用命令窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>K</kbd></b>
-        <span>文件管理窗格</span><b><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>F</kbd></b>
-        <span>查找条内 上/下一个</span><b><kbd>Shift</kbd><kbd>Enter</kbd> / <kbd>Enter</kbd></b>
-        <span>执行命令页</span><b><kbd>Ctrl</kbd><kbd>Enter</kbd></b>
-        <span>关闭弹层 / 清空搜索</span><b><kbd>Esc</kbd></b>
-      </div>`,
-    actions: [{ label: "知道了", primary: true }],
-  });
+/** 菜单右侧的快捷键提示：读取当前绑定（用户可改），空绑定就不显示 */
+function menuAccel(id: ShortcutId): string | undefined {
+  const combo = shortcutBinding(id);
+  return combo ? displayCombo(combo) : undefined;
 }
 
 function showAbout(): void {
@@ -978,7 +958,7 @@ window.addEventListener(
     // 录制加锁快捷键期间同样整段让路，否则会顺手把别的动作也触发了
     if (isLocked() || isCapturingShortcut()) return;
 
-    // 立即加锁：快捷键可配置，所以必须在下面那些固定组合之前判断
+    // 立即加锁：快捷键可配置，所以必须在下面那些可改绑动作之前判断
     if (matchesLockShortcut(event)) {
       event.preventDefault();
       event.stopPropagation();
@@ -1001,77 +981,71 @@ window.addEventListener(
       return;
     }
 
-    const mod = event.ctrlKey || event.metaKey;
-    if (!mod) return;
-
-    // 命令面板开着时键盘归面板：这里放行，避免 Ctrl+K 把自己关掉又打开
-    if (isPaletteOpen()) return;
-
-    const key = event.key.toLowerCase();
-
-    // 终端里 Ctrl+K / Ctrl+F 是 readline 的 kill-line / forward-char，都是高频编辑键。
-    // 焦点在终端内时让给远端（否则 xterm 的 keydown 监听根本收不到事件，远端拿不到 \x0b / \x06）；
-    // 命令面板在终端外的场景仍走 Ctrl+K，顶栏菜单里也留了入口。
+    // 终端里纯 Ctrl+字母（Ctrl+C/D/L/R/W/A/E/K/F…）是 shell / readline 的输入，
+    // 一律交给远端，不能被应用快捷键抢占；需要终端内可用的动作必须带 Shift 或 Alt
     const inTerminal = event.target instanceof Element && event.target.closest(".xterm") !== null;
-    if (inTerminal && !event.shiftKey && (key === "k" || key === "f")) return;
+    if (inTerminal && isTerminalPassthrough(event)) return;
 
-    // Ctrl+K 命令面板（不带 Shift，Ctrl+Shift+K 仍是「常用命令」窗格）
-    if (key === "k" && !event.shiftKey) {
-      event.preventDefault();
-      event.stopPropagation();
-      openPalette(ctx);
-      return;
-    }
+    // 命令面板或模态弹窗（确认框 / 快捷键管理 / 高亮管理…）开着时键盘归它：
+    // 这里统一放行，避免底下的全局快捷键被误触（Esc 由各弹层自己处理）
+    if (isPaletteOpen() || document.querySelector(".modal-mask")) return;
 
-    // Ctrl+F 终端内查找
-    if (key === "f" && !event.shiftKey) {
-      event.preventDefault();
-      event.stopPropagation();
-      workspace.openFind();
-      return;
-    }
+    const action = matchShortcut(event, "global", shortcutBinding);
+    if (!action || (action === "lock.now" && !lockEnabled())) return;
 
-    // 字号缩放：Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0（不管有没有 Shift）
-    if (key === "=" || key === "+") {
-      event.preventDefault();
-      event.stopPropagation();
-      zoomTerm(1);
-      return;
-    }
-    if (key === "-" || key === "_") {
-      event.preventDefault();
-      event.stopPropagation();
-      zoomTerm(-1);
-      return;
-    }
-    if (key === "0") {
-      event.preventDefault();
-      event.stopPropagation();
-      resetTermFont();
-      return;
-    }
-
-    if (event.key === "Tab") {
-      event.preventDefault();
-      event.stopPropagation();
-      workspace.cycle(event.shiftKey ? -1 : 1);
-      return;
-    }
-    if (!event.shiftKey) return;
-
-    const handled = ["t", "w", "b", "j", "k", "d", "e", "f"].includes(key);
-    if (!handled) return;
     event.preventDefault();
     event.stopPropagation();
 
-    if (key === "t") openHostPicker(newSessionButton);
-    else if (key === "w") workspace.closeActivePane();
-    else if (key === "b") togglePane("hosts");
-    else if (key === "j") togglePane("history");
-    else if (key === "k") togglePane("snippets");
-    else if (key === "f") togglePane("files");
-    else if (key === "d") workspace.splitActive("row");
-    else if (key === "e") workspace.splitActive("column");
+    switch (action) {
+      case "palette.open":
+        openPalette(ctx);
+        break;
+      case "session.new":
+        openHostPicker(newSessionButton);
+        break;
+      case "tab.next":
+        workspace.cycle(1);
+        break;
+      case "tab.prev":
+        workspace.cycle(-1);
+        break;
+      case "tab.close":
+        workspace.closeActivePane();
+        break;
+      case "lock.now":
+        void lockNow();
+        break;
+      case "split.row":
+        workspace.splitActive("row");
+        break;
+      case "split.column":
+        workspace.splitActive("column");
+        break;
+      case "pane.hosts":
+        togglePane("hosts");
+        break;
+      case "pane.history":
+        togglePane("history");
+        break;
+      case "pane.snippets":
+        togglePane("snippets");
+        break;
+      case "pane.files":
+        togglePane("files");
+        break;
+      case "font.zoomIn":
+        zoomTerm(1);
+        break;
+      case "font.zoomOut":
+        zoomTerm(-1);
+        break;
+      case "font.reset":
+        resetTermFont();
+        break;
+      case "terminal.find":
+        workspace.openFind();
+        break;
+    }
   },
   true,
 );
@@ -1102,6 +1076,8 @@ async function boot(): Promise<void> {
 
   await loadPrefs();
   applyTheme(getPrefs().theme);
+  // 老版本把加锁快捷键放在 config.json，首次升级时搬进统一的 ui.json.shortcuts 表
+  migrateLockShortcut();
 
   try {
     await Promise.all([reloadHosts(), reloadGroups(), loadHistory(), loadSnippets()]);

@@ -13,6 +13,12 @@
 
 import { api } from "./api";
 import { normalizeSnippetGroup } from "./snippet-params";
+import {
+  normalizeCombo,
+  normalizeShortcutOverrides,
+  shortcutDef,
+  type ShortcutId,
+} from "./shortcuts";
 import { isThemeChoice, type ThemeChoice } from "./theme";
 
 export type PaneKey = "hosts" | "history" | "snippets" | "files";
@@ -129,6 +135,8 @@ export interface UiPrefs {
   historyView: HistoryView;
   /** 终端高亮规则（右键菜单「标记颜色」产生，重启后仍然生效） */
   highlights: HighlightRule[];
+  /** 自定义快捷键覆盖表（动作 id → 组合键；空串 = 禁用该动作，缺省用默认值） */
+  shortcuts: Record<string, string>;
   /** 已经弹过更新公告的应用版本；空串 = 首次安装（下次启动展示） */
   announcementSeen: string;
 }
@@ -193,7 +201,7 @@ export function defaultPrefs(): UiPrefs {
       hosts: { visible: true, dock: "left", collapsed: false, order: 0 },
       history: { visible: true, dock: "bottom", collapsed: false, order: 1 },
       snippets: { visible: true, dock: "right", collapsed: false, order: 2 },
-      // 默认不打扰既有布局：从「查看 → 文件管理」或 Ctrl+Shift+F 打开，
+      // 默认不打扰既有布局：从「查看 → 文件管理」或 Ctrl+Shift+M 打开，
       // 打开后停靠在右侧，与常用命令同区（手风琴列）
       files: { visible: false, dock: "right", collapsed: false, order: 3 },
     },
@@ -211,6 +219,8 @@ export function defaultPrefs(): UiPrefs {
     historyView: "list",
     // 高亮规则默认没有：右键「标记颜色」才会往里加
     highlights: [],
+    // 快捷键默认全用内置组合；这里只存用户改过的项
+    shortcuts: {},
     // 首次安装还没有看过任何版本的公告
     announcementSeen: "",
   };
@@ -314,6 +324,7 @@ export function normalizePrefs(raw: unknown): UiPrefs {
   }
 
   base.highlights = clampHighlights(source.highlights);
+  base.shortcuts = normalizeShortcutOverrides(source.shortcuts);
   if (typeof source.announcementSeen === "string") {
     base.announcementSeen = source.announcementSeen.trim();
   }
@@ -473,6 +484,50 @@ function commit(): void {
 
 export function updatePrefs(patch: Partial<UiPrefs>): void {
   prefs = { ...prefs, ...patch };
+  commit();
+}
+
+/* ------------------------------------------------------------------ 快捷键绑定 */
+
+/** 当前生效的组合键：有覆盖用覆盖（空串 = 禁用），否则回落到动作默认值 */
+export function shortcutBinding(id: ShortcutId): string {
+  if (Object.prototype.hasOwnProperty.call(prefs.shortcuts, id)) {
+    return prefs.shortcuts[id] ?? "";
+  }
+  return shortcutDef(id).defaultCombo;
+}
+
+/** 是否被用户显式改过（含清空为禁用）；界面据此决定是否显示「恢复默认」 */
+export function hasShortcutOverride(id: ShortcutId): boolean {
+  return Object.prototype.hasOwnProperty.call(prefs.shortcuts, id);
+}
+
+/**
+ * 写入某个动作的绑定。
+ * 改回默认值时直接删掉覆盖项，保持 ui.json 精简；空串表示禁用该快捷键。
+ */
+export function setShortcutBinding(id: ShortcutId, combo: string): void {
+  const def = shortcutDef(id);
+  const raw = combo.trim();
+  const normalized = raw === "" ? "" : normalizeCombo(raw) ?? "";
+  const next = { ...prefs.shortcuts };
+  if (normalized === def.defaultCombo) delete next[id];
+  else next[id] = normalized;
+  prefs = { ...prefs, shortcuts: next };
+  commit();
+}
+
+export function resetShortcutBinding(id: ShortcutId): void {
+  if (!hasShortcutOverride(id)) return;
+  const next = { ...prefs.shortcuts };
+  delete next[id];
+  prefs = { ...prefs, shortcuts: next };
+  commit();
+}
+
+export function resetAllShortcuts(): void {
+  if (!Object.keys(prefs.shortcuts).length) return;
+  prefs = { ...prefs, shortcuts: {} };
   commit();
 }
 

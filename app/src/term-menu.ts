@@ -10,6 +10,8 @@
  */
 
 import type { Sessions } from "./sessions";
+import { shortcutBinding } from "./prefs";
+import { displayCombo, type ShortcutId } from "./shortcuts";
 import { HIGHLIGHT_COLORS, clearHighlights, highlightRules, type AddResult } from "./stores/highlights";
 import { HIGHLIGHT_MAX, HIGHLIGHT_TEXT_MAX } from "./prefs";
 import { closePopover, confirmDialog, contextMenu, escapeHtml, icon, popover, toast } from "./ui";
@@ -20,10 +22,16 @@ export interface TerminalMenuContext {
   /** 鼠标落点（视口坐标） */
   x: number;
   y: number;
-  /** 打开底部查找条（与 Ctrl+F 同一条路径） */
+  /** 打开底部查找条（与快捷键同一条路径） */
   find(): void;
   /** 打开「高亮文本」管理窗口 */
   manageHighlights(): void;
+}
+
+/** 菜单右侧的快捷键提示：读当前配置，改键后立刻跟着变；空串/禁用不显示 */
+function accelHtml(id: ShortcutId): string {
+  const combo = shortcutBinding(id);
+  return combo ? `<span class="menu-accel">${escapeHtml(displayCombo(combo))}</span>` : "";
 }
 
 export function openTerminalMenu(ctx: TerminalMenuContext): void {
@@ -39,25 +47,25 @@ export function openTerminalMenu(ctx: TerminalMenuContext): void {
   menu.innerHTML = `
     <div class="menu-head">${escapeHtml(record?.title ?? "会话")}</div>
     <button type="button" data-act="copy" ${hasSelection ? "" : "disabled"}>
-      ${icon("copy", 13)} 复制<span class="menu-accel">Shift+Del</span>
+      ${icon("copy", 13)} 复制${accelHtml("term.copy")}
     </button>
     <button type="button" data-act="copy-command" ${command ? "" : "disabled"}>
       ${icon("play", 13)} 复制命令
     </button>
-    <button type="button" data-act="paste">${icon("paste", 13)} 粘贴<span class="menu-accel">Shift+Ins</span></button>
+    <button type="button" data-act="paste">${icon("paste", 13)} 粘贴${accelHtml("term.paste")}</button>
     <button type="button" data-act="paste-selection" ${hasSelection ? "" : "disabled"}>
-      ${icon("import", 13)} 粘贴选中的文本<span class="menu-accel">Ctrl+Shift+X</span>
+      ${icon("import", 13)} 粘贴选中的文本${accelHtml("term.pasteSelection")}
     </button>
-    <button type="button" data-act="select-all">${icon("selectAll", 13)} 全选<span class="menu-accel">Ctrl+Shift+A</span></button>
+    <button type="button" data-act="select-all">${icon("selectAll", 13)} 全选${accelHtml("term.selectAll")}</button>
     <div class="menu-sep"></div>
     <button type="button" data-act="find">
-      ${icon("search", 13)} 查找<span class="menu-accel">Ctrl+F</span>
+      ${icon("search", 13)} 查找${accelHtml("terminal.find")}
     </button>
     <button type="button" data-act="prev-command" ${marks ? "" : "disabled"}>
-      ${icon("up", 13)} 转到上一个命令<span class="menu-accel">Ctrl+Shift+←</span>
+      ${icon("up", 13)} 转到上一个命令${accelHtml("term.prevCommand")}
     </button>
     <button type="button" data-act="next-command" ${marks ? "" : "disabled"}>
-      ${icon("down", 13)} 转到下一个命令<span class="menu-accel">Ctrl+Shift+→</span>
+      ${icon("down", 13)} 转到下一个命令${accelHtml("term.nextCommand")}
     </button>
     <div class="menu-sep"></div>
     <button type="button" data-act="color" ${hasSelection ? "" : "disabled"}>
@@ -68,7 +76,7 @@ export function openTerminalMenu(ctx: TerminalMenuContext): void {
       ${icon("eraser", 13)} 清空高亮${highlightCount ? `<span class="menu-accel">${highlightCount}</span>` : ""}
     </button>
     <div class="menu-sep"></div>
-    <button type="button" data-act="clear-screen">${icon("refresh", 13)} 清屏<span class="menu-accel">Ctrl+L</span></button>
+    <button type="button" data-act="clear-screen">${icon("refresh", 13)} 清屏${accelHtml("term.clearScreen")}</button>
     <button type="button" data-act="clear-all">${icon("trash", 13)} 全部清除</button>`;
 
   contextMenu(ctx.x, ctx.y, menu);

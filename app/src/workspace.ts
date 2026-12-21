@@ -13,8 +13,9 @@ import type { SearchAddon } from "@xterm/addon-search";
 
 import { api, closeSelfWindow, type Host, type TabSpec } from "./api";
 import { onBus } from "./bus";
-import { getPrefs } from "./prefs";
+import { getPrefs, shortcutBinding } from "./prefs";
 import type { Sessions } from "./sessions";
+import { displayCombo } from "./shortcuts";
 import { openTerminalMenu } from "./term-menu";
 import { findDecorations, resolveTheme } from "./theme";
 import {
@@ -300,7 +301,8 @@ export class Workspace {
     const newButton = document.createElement("button");
     newButton.className = "tab-add";
     newButton.type = "button";
-    newButton.title = "新建会话（Ctrl+Shift+T）";
+    const newCombo = shortcutBinding("session.new");
+    newButton.title = newCombo ? `新建会话（${displayCombo(newCombo)}）` : "新建会话";
     newButton.innerHTML = icon("plus", 14);
     newButton.addEventListener("click", () => this.requestNewSession());
     // 独立窗口没有主机选择流程，不给「新建会话」入口
@@ -322,7 +324,8 @@ export class Workspace {
 
     const closeButton = document.createElement("button");
     closeButton.className = "icon-btn";
-    closeButton.title = "关闭当前标签（Ctrl+Shift+W）";
+    const closeCombo = shortcutBinding("tab.close");
+    closeButton.title = closeCombo ? `关闭当前标签（${displayCombo(closeCombo)}）` : "关闭当前标签";
     closeButton.innerHTML = icon("close", 13);
     closeButton.addEventListener("click", () => void this.closeActive());
     actions.appendChild(closeButton);
@@ -2204,7 +2207,7 @@ export class Workspace {
     };
   }
 
-  /** Ctrl+F：在当前聚焦的终端上打开查找条（不动滚动位置，除非跳到命中） */
+  /** 终端内查找（默认 Ctrl+Shift+F）：在当前聚焦的终端上打开查找条（不动滚动位置，除非跳到命中） */
   openFind(): void {
     if (!this.activeSessionId()) {
       toast("先打开一个会话再查找");

@@ -1,4 +1,6 @@
 import { api, type Host } from "../api";
+import { shortcutBinding } from "../prefs";
+import { matchesBinding } from "../shortcuts";
 import { pushHistory } from "../stores/history";
 import { errorText, type View } from "../ui";
 
@@ -65,8 +67,9 @@ export function mountCommand(root: HTMLElement, host: Host): View {
 
   run.addEventListener("click", execute);
   input.addEventListener("keydown", (event) => {
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+    if (matchesBinding(event, shortcutBinding("command.run"))) {
       event.preventDefault();
+      event.stopPropagation();
       void execute();
     }
   });

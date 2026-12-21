@@ -294,6 +294,8 @@ const dialogStack: HTMLElement[] = [];
 export function dialog(options: {
   title: string;
   body?: string;
+  /** 纯文本预览（如待粘贴内容）：等宽、可滚动，自动转义 */
+  preview?: string;
   fields?: Array<{
     id: string;
     label?: string;
@@ -323,9 +325,10 @@ export function dialog(options: {
       .join("");
 
     mask.innerHTML = `
-      <div class="modal">
+      <div class="modal" tabindex="-1">
         <h3>${escapeHtml(options.title)}</h3>
         ${options.body ? `<p class="modal-body">${options.body}</p>` : ""}
+        ${options.preview !== undefined ? `<pre class="modal-preview">${escapeHtml(options.preview)}</pre>` : ""}
         ${fieldsHtml}
         <div class="modal-actions">
           ${options.actions
@@ -339,8 +342,14 @@ export function dialog(options: {
     document.body.appendChild(mask);
     dialogStack.push(mask);
     const first = mask.querySelector<HTMLInputElement>("input,textarea");
-    first?.focus();
-    first?.select?.();
+    if (first) {
+      first.focus();
+      first.select?.();
+    } else {
+      // 没有输入框时把焦点收进弹窗：否则按键（尤其回车 / Esc）还会落到背后的终端上，
+      // 回车也没法当作「确认」来用
+      mask.querySelector<HTMLElement>(".modal")?.focus({ preventScroll: true });
+    }
 
     const finish = (result: { action: string; values: Record<string, string> } | null) => {
       const at = dialogStack.lastIndexOf(mask);
@@ -362,12 +371,17 @@ export function dialog(options: {
       if (event.key === "Escape") {
         event.stopPropagation();
         finish(null);
+        return;
       }
-      if (event.key === "Enter" && (event.target as HTMLElement).tagName !== "TEXTAREA") {
-        event.preventDefault();
-        const primary = options.actions.findIndex((a) => a.primary);
-        finish({ action: options.actions[primary >= 0 ? primary : 0].label, values: collect() });
-      }
+      if (event.key !== "Enter" || event.isComposing) return;
+      const target = event.target as HTMLElement | null;
+      // 多行输入框里的回车是换行；焦点在动作按钮上时交给按钮自己的 click，
+      // 其余情况（焦点在弹窗、单行输入框等）回车就是确认主操作
+      if (target?.tagName === "TEXTAREA") return;
+      if (target?.closest("button") && mask.contains(target)) return;
+      event.preventDefault();
+      const primary = options.actions.findIndex((a) => a.primary);
+      finish({ action: options.actions[primary >= 0 ? primary : 0].label, values: collect() });
     };
     document.addEventListener("keydown", onKey, true);
 

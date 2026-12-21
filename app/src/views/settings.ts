@@ -11,13 +11,15 @@ import {
   type StartupState,
 } from "../api";
 import { emitBus, onBus } from "../bus";
-import { applyLockState, captureShortcut, lockNow } from "../lock";
+import { applyLockState, lockNow, lockState, setLockShortcut } from "../lock";
 import { LEVELS, LEVEL_NAME, resolvePermission } from "../permissions";
-import { getPrefs, updatePrefs } from "../prefs";
+import { getPrefs, shortcutBinding, updatePrefs } from "../prefs";
+import { SHORTCUT_DEFS, captureShortcut, displayCombo, validateShortcutChange } from "../shortcuts";
 import { declaredPaths, displayPath } from "../stores/groups";
 import { applyTheme, systemPrefersLight, THEMES, type ThemeChoice } from "../theme";
 import { dialog, errorText, escapeHtml, icon, toast, type View } from "../ui";
 import { openHostEditor } from "./host-editor";
+import { openShortcutManager } from "./shortcuts";
 
 const INHERIT_RULE: PermissionRule = { mode: "inherit", level: "askAll" };
 
@@ -188,6 +190,19 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
     </div>
 
     <div class="panel">
+      <h3 class="panel-title">快捷键</h3>
+      <div class="row">
+        <button class="ghost" id="st-shortcuts">管理快捷键…</button>
+        <span class="hint">共 <b id="st-shortcut-count"></b> 项可自定义，修改即刻生效并保存</span>
+      </div>
+      <div class="hint">
+        完整快捷键表按类别列出：应用与导航、窗格与字号、终端动作、工具页，以及不可重绑的固定上下文按键。
+        绑定保存在 <code>ui.json</code> 的 <code>shortcuts</code> 里；终端里纯 Ctrl+字母 属于远端输入，
+        不会再被全局快捷键抢走。软件锁的立即加锁快捷键也收在同一张表里。
+      </div>
+    </div>
+
+    <div class="panel">
       <h3 class="panel-title">
         MCP 服务
         <span class="pill" id="st-mcp-pill"></span>
@@ -329,7 +344,8 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
     lock: {
       enabled: lockInfo.enabled,
       idleMinutes: lockInfo.idleMinutes,
-      shortcut: lockInfo.shortcut,
+      // 以统一快捷键表为准，别拿本页打开时的旧快照覆盖后端字段
+      shortcut: shortcutBinding("lock.now"),
     },
   });
 
@@ -588,6 +604,7 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
    */
   const renderLockPanel = () => {
     const on = lockInfo.enabled;
+    const lockCombo = shortcutBinding("lock.now");
     lockSwitch.checked = on;
     lockPill.textContent = on ? "已启用" : "已关闭";
     lockPill.classList.toggle("ok", on);
@@ -599,8 +616,8 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
     // 锁没启用时，空闲时间与快捷键都不会生效，置灰比留着让人误以为已生效好
     lockIdle.disabled = !on;
     lockShortcutBtn.disabled = !on;
-    lockShortcutClear.disabled = !on || !lockInfo.shortcut;
-    lockShortcutBtn.textContent = lockInfo.shortcut || "未设置";
+    lockShortcutClear.disabled = !on || !lockCombo;
+    lockShortcutBtn.textContent = lockCombo ? displayCombo(lockCombo) : "未设置";
     lockNowBtn.disabled = !on;
   };
 
@@ -705,31 +722,31 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
   });
 
   lockShortcutBtn.addEventListener("click", async () => {
-    if (!lockInfo.enabled) return;
+    if (!lockInfo.enabled || lockShortcutBtn.classList.contains("is-capturing")) return;
     lockShortcutBtn.textContent = "按下组合键…";
     lockShortcutBtn.classList.add("is-capturing");
-    const combo = await captureShortcut();
+    const combo = await captureShortcut({
+      validate: (next) => validateShortcutChange("lock.now", next, shortcutBinding),
+      onInvalid: (message) => toast(message, true),
+    });
     lockShortcutBtn.classList.remove("is-capturing");
     if (!combo) {
       renderLockPanel();
       return;
     }
-    try {
-      commitLock(await api.lockSetShortcut(combo));
-      toast(`加锁快捷键已设为 ${combo}`);
-    } catch (error) {
-      toast(errorText(error), true);
-      renderLockPanel();
-    }
+    await setLockShortcut(combo);
+    // 同步本页持有的旧配置副本（collect() 会把 lock.shortcut 原样带回），
+    // 否则随后保存设置会把后端旧字段写回旧值
+    lockInfo = lockState() ?? lockInfo;
+    toast(`加锁快捷键已设为 ${displayCombo(combo)}`);
+    renderLockPanel();
   });
 
   lockShortcutClear.addEventListener("click", async () => {
-    try {
-      commitLock(await api.lockSetShortcut(""));
-      toast("已清除加锁快捷键");
-    } catch (error) {
-      toast(errorText(error), true);
-    }
+    await setLockShortcut("");
+    lockInfo = lockState() ?? lockInfo;
+    toast("已清除加锁快捷键");
+    renderLockPanel();
   });
 
   // 走 lock.ts 的封装而不是直接调后端：只有它会顺带把遮罩盖上来
@@ -927,6 +944,11 @@ export async function mountSettings(root: HTMLElement): Promise<View> {
   root.querySelector<HTMLInputElement>("#st-capture")!.addEventListener("change", (event) => {
     updatePrefs({ captureTerminalHistory: (event.target as HTMLInputElement).checked });
   });
+
+  root.querySelector<HTMLButtonElement>("#st-shortcuts")!.addEventListener("click", () => {
+    openShortcutManager();
+  });
+  root.querySelector<HTMLElement>("#st-shortcut-count")!.textContent = String(SHORTCUT_DEFS.length);
 
   root.querySelector("#st-regen")!.addEventListener("click", () => {
     const bytes = new Uint8Array(16);
